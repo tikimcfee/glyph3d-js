@@ -154,6 +154,8 @@ struct Q {
 pub struct ConnOut {
     q: Mutex<Q>,
     notify: Notify,
+    /// The writer has ended: everything it was going to write is in the socket, or it failed.
+    written_out: AtomicBool,
 }
 
 impl ConnOut {
@@ -232,8 +234,20 @@ impl ConnOut {
         self.q.lock().unwrap().closed
     }
 
+    /// Whether the writer has ended: after `close_after_drain`, that the last frame queued (an
+    /// `ERROR`, a follower's last document) has been handed to the socket, where the peer can
+    /// read it even once this process has gone.
+    pub fn written_out(&self) -> bool {
+        self.written_out.load(SeqCst)
+    }
+
     /// Writes the queue to `w` until the connection closes.
     pub async fn run_writer<W: tokio::io::AsyncWrite + Unpin>(&self, w: W) {
+        self.write_queue(w).await;
+        self.written_out.store(true, SeqCst);
+    }
+
+    async fn write_queue<W: tokio::io::AsyncWrite + Unpin>(&self, w: W) {
         use tokio::io::AsyncWriteExt;
         let mut w = tokio::io::BufWriter::with_capacity(256 << 10, w);
         loop {

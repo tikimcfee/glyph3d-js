@@ -568,8 +568,9 @@ impl Hub {
         self.joined.notified().await;
     }
 
-    pub fn has_followers(&self) -> bool {
-        !self.followers.lock().unwrap().is_empty()
+    /// Whether connection `conn` follows the status document (it hears a namespace's end there).
+    pub fn follows(&self, conn: u64) -> bool {
+        self.followers.lock().unwrap().contains_key(&conn)
     }
 }
 

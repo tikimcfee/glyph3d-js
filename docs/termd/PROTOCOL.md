@@ -1,4 +1,4 @@
-# The termd wire, version 1.5
+# The termd wire, version 1.6
 
 `g3d-termd` keeps terminals alive: it owns each terminal's pseudo-terminal (PTY), its
 process and a libghostty-vt emulator holding the terminal's screen and scrollback.
@@ -18,8 +18,9 @@ the features of the same names, the `unsafe_paste` code). What is marked **(1.3)
 `key`'s `option_as_alt` and the feature of the same name. What is marked **(1.4)** is new in 1.4:
 pointer events (`mouse` and the feature of the same name). What is marked **(1.5)** is new in 1.5:
 a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_stream`), process
-trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. The daemon
-on branch `termd` speaks all of 1.5 and announces `proto` `[1, 5]`.
+trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
+marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`). The
+daemon on branch `termd` speaks all of 1.6 and announces `proto` `[1, 6]`.
 
 ## At a glance
 
@@ -181,7 +182,7 @@ The first frame a client sends is `HELLO`:
 The daemon replies `WELCOME`:
 
 ```json
-{"proto": [1, 5], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
+{"proto": [1, 6], "daemon": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1",
  "ns": "default", "pid": 41200, "instance": "8c1f0e7a9b2d4c55", "generation": 2,
  "holder": {"pid": 41190, "version": "g3d-termd/0.2.0"},
  "features": ["raw", "view", "capture", "status", "upgrade", "env", "key", "paste", "option_as_alt", "mouse", "paste_stream"], "max_frame": 16777216}
@@ -785,7 +786,9 @@ client that wants liveness pings.
 
 `{"req": 12, "op": "stop"}` kills every terminal (as `kill` does) and exits the daemon
 after replying. Every shell in the namespace dies. It exists for tests and for ending a
-namespace on purpose; to replace the daemon, use [`upgrade`](#upgrade-11).
+namespace on purpose; to replace the daemon, use [`upgrade`](#upgrade-11). (1.6) Every
+connection hears that the namespace left, the one that asked after its reply
+([A namespace that leaves](#a-namespace-that-leaves-16)).
 
 ### `status` (1.1)
 
@@ -820,8 +823,9 @@ fresh gauges. A status event is dropped, not queued, when the connection is behi
 ones: the next one replaces it. `status_follow` again changes the interval; `status_unfollow`
 stops them; closing the connection does too. A connection that only follows status (and pings)
 doesn't keep an empty daemon alive ([Transport](#transport)): when the namespace leaves (idle
-exit, `stop`), each follower gets a last document with `daemon.exiting: true` and no terminals,
-then the connection closes.
+exit, `stop`, the holder's `SIGTERM`), each follower gets a last document with `daemon.exiting:
+true` and no terminals, then the connection closes. That document is a follower's notice: it gets
+no `ERROR` `exiting` ([A namespace that leaves](#a-namespace-that-leaves-16)).
 
 The document (the `EVENT` carries it with `"ev": "status"` added; numbers are integers, times are
 Unix epoch milliseconds, sizes are bytes):
@@ -829,7 +833,7 @@ Unix epoch milliseconds, sizes are bytes):
 ```json
 {"at": 1794519127407,
  "daemon": {
-   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 5],
+   "version": "g3d-termd/0.2.0", "engine": "libghostty-vt/1.0.1", "proto": [1, 6],
    "ns": "default", "socket": "/run/user/1000/g3d/termd-default.sock",
    "log": "/home/user/.local/state/g3d/termd-default.log", "exiting": false,
    "instance": "8c1f0e7a9b2d4c55", "started_at": 1794518713751, "connections": 4,
@@ -1114,7 +1118,9 @@ the socket does not. A client that wants to ride a restart:
 2. **What `connect` says.** While the holder lives, `connect` succeeds even before a brain is
    accepting; `HELLO` is answered when one is. `ENOENT` or `ECONNREFUSED` means no holder: the
    namespace and every terminal in it are gone; so is `ECONNRESET` on a connection that raced in
-   just as the namespace left (its socket is removed first, so this window is milliseconds). `ERROR` `brain_failed` means the holder is alive
+   just as the namespace left (its socket is removed first, so this window is milliseconds). (1.6)
+   A connection that ended with `ERROR` `exiting` needs no `connect` to learn it: the namespace
+   left on purpose ([below](#a-namespace-that-leaves-16)). `ERROR` `brain_failed` means the holder is alive
    (so are the programs, frozen once they fill their output buffers) but no brain is running; its
    `message` says why. It may arrive before your `HELLO` is read ([Handshake](#handshake)): read
    it even if writing `HELLO` failed, and don't count it as a dropped connection. Retry slowly
@@ -1135,6 +1141,24 @@ it redraws, and `seq` resumes past every byte the crashed brain read, so it neve
 the crashed brain read but never saved is missing from screens and history; the status document
 counts it (`unseen`, `restored`).
 
+## A namespace that leaves (1.6)
+
+A namespace ends on purpose in three ways: `stop`, `SIGTERM` to its holder, and the idle exit
+([Transport](#transport)). Its terminals are ended first, so their subscribers get `exit` and
+`closed` as for any terminal. Then every connection is told and closed:
+
+- a connection that follows the status document gets its last document, `daemon.exiting: true`
+  ([`status_follow`](#status_follow-status_unfollow-11));
+- every other connection gets `ERROR` `{"code": "exiting", "message": "…"}`, after everything
+  already on its way to it. The message names the cause (`stop`, `SIGTERM`, or the idle rule).
+
+`exiting` means the opposite of `restart`: there is nothing to reconnect to. The socket is
+removed as the `ERROR` goes out (a `connect` a moment later finds `ENOENT`), every terminal has
+ended, and a new daemon may take the name at once, with a new `instance`. A client that sees a connection close
+with neither `exiting` nor `restart` (a bare end of file, a reset) is looking at a crash or a
+kill, and follows [Restarts](#restarts-11). A daemon from before 1.6 closes without the `ERROR`;
+there a `connect` answering `ENOENT` is how a client learns the same thing.
+
 ## Errors and closing
 
 A malformed frame gets `ERROR` `{"code": "...", "message": "..."}` and the daemon closes
@@ -1148,6 +1172,7 @@ the connection:
 | `auth` | the peer is another user |
 | `restart` | (1.1) the daemon's engine is being replaced on purpose; reconnect now ([Restarts](#restarts-11)) |
 | `brain_failed` | (1.1) the holder answered because no brain is running; `message` says why and where the log is |
+| `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
 
 Request-level failures are `REPLY` errors and the connection stays.
 
@@ -1334,6 +1359,10 @@ writes, and send keystrokes as `INPUT`.
 
 ## Versions
 
+- **1.6**: a namespace that leaves on purpose tells every connection: `ERROR` `exiting` to each
+  that doesn't follow the status document (a follower already had `daemon.exiting`). Additive: a
+  1.5 client reads an `ERROR` whose code it doesn't know and a closed connection, where it read a
+  closed connection before.
 - **1.5**: a paste of any size: `paste`'s `more`, the feature `paste_stream`; a `paste` waits for
   room in the program's input buffer instead of failing `input_full`, and its reply waits with it.
   Process trees: `kill` ends a terminal's whole tree by the close rule (`SIGHUP`, then `SIGTERM`,

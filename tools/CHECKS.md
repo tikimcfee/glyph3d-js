@@ -954,7 +954,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   and subscribe-as-own with nothing changed, `resize`'s frames ahead of its reply, a bell before
   the first subscriber not kept for it, a daemon started at a low open-file limit holding more
   terminals than that limit (the holder and the brain each logging the raise, a program keeping
-  the starter's limit), a `create` that fails after its program started leaving no program, input
+  the starter's limit), a `create` that fails after its program started leaving no program, a
+  namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
+  follower in its last document, input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,

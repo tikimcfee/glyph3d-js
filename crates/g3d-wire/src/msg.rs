@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The protocol version this crate speaks: `[major, minor]`.
-pub const PROTO: [u32; 2] = [1, 5];
+pub const PROTO: [u32; 2] = [1, 6];
 /// The features of the 1.0 core.
 pub const FEATURES: [&str; 3] = ["raw", "view", "capture"];
 /// The features this daemon announces: the core plus `status`, `upgrade` and `env` (1.1), `key`
@@ -107,6 +107,9 @@ pub mod code {
     pub const RESTART: &str = "restart";
     /// (1.1) The holder answered: no brain is running. The message says why.
     pub const BRAIN_FAILED: &str = "brain_failed";
+    /// (1.6) The namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its
+    /// terminals are ended and nothing will listen at its socket. Not a restart: don't reconnect.
+    pub const EXITING: &str = "exiting";
     // `error` events only.
     /// The terminal failed inside termd; `exit` and `closed` follow.
     pub const PANIC: &str = "panic";

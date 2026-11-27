@@ -57,7 +57,7 @@ fn handshake_refuses_another_major() {
             "paste_stream"
         ]
     );
-    assert_eq!(c.welcome.proto, [1, 5]);
+    assert_eq!(c.welcome.proto, [1, 6]);
     // 1.1: the namespace's identity, the brain's generation, the holder.
     assert_eq!(c.welcome.instance.as_ref().map(String::len), Some(16));
     assert_eq!(c.welcome.generation, Some(1));
@@ -1614,4 +1614,59 @@ fn a_take_with_a_size_from_a_wedged_owner_reads_the_old_sizes_bytes_first() {
         "{old} lines written at 24x80 came after the size event (seq {size_seq}); the line in flight is all there may be"
     );
     assert!(size_seq > sb.seq, "the PTY held old-size lines to read before the resize");
+}
+
+/// A namespace that leaves on purpose says so to every connection (protocol 1.6): `ERROR`
+/// `exiting`, after whatever was already on its way (a subscriber's `exit` and `closed`), where a
+/// bare close read like a crash. A status follower hears it in its last document instead. `stop`
+/// and the holder's `SIGTERM` both.
+#[test]
+fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
+    // How a connection ended: the frames it got on the way, then the error that closed it.
+    fn end_of(c: &mut Client) -> (Seen, g3d::client::ClientError) {
+        let mut seen = Seen::default();
+        loop {
+            match c.next_frame() {
+                Ok(f) => seen.take(&f),
+                Err(e) => return (seen, e),
+            }
+        }
+    }
+    for how in ["stop", "SIGTERM"] {
+        let mut d = Daemon::start();
+        let mut idle = d.client();
+        let mut sub = d.client();
+        create(&mut sub, "t", &["sleep", "100"], 40, 5);
+        subscribe(&mut sub, "t", Role::Attach, None);
+        let mut follower = d.client();
+        let _: StatusFollowReply = follower.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+        let mut asker = d.client();
+        if how == "stop" {
+            let _: Empty = asker.request(Op::Stop).unwrap();
+        } else {
+            unsafe { libc::kill(d.pid() as i32, libc::SIGTERM) };
+        }
+
+        // A connection that did nothing, the one that asked, and a subscriber: each is told.
+        for (who, c) in [("an idle connection", &mut idle), ("the asker", &mut asker), ("a subscriber", &mut sub)] {
+            let (seen, err) = end_of(c);
+            assert_eq!(err.code(), Some(code::EXITING), "{how}: {who} was closed with {err:?} after {:?}", seen.trace);
+            assert!(err.to_string().contains(how), "{how}: the message says why: {err}");
+            if who == "a subscriber" {
+                let n = seen.trace.len();
+                assert_eq!(
+                    &seen.trace[n - 2..],
+                    ["exit", "closed"],
+                    "{how}: its terminal ended first: {:?}",
+                    seen.trace
+                );
+            }
+        }
+        // The follower: its last document, then the close; no ERROR for it.
+        let (seen, err) = end_of(&mut follower);
+        let last = seen.events.iter().rev().find_map(|e| if let Event::Status(doc) = e { Some(doc) } else { None });
+        assert!(last.expect("a status document").daemon.exiting, "{how}: the follower's last document says exiting");
+        assert!(err.code().is_none(), "{how}: the follower was closed with {err:?}");
+        d.stop();
+    }
 }

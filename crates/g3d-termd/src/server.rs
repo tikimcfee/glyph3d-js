@@ -72,9 +72,16 @@ impl Server {
     }
 }
 
+/// The `ERROR` a connection gets when the namespace leaves on purpose (protocol 1.6): it is told
+/// so, where a bare close would read like a crash until its reconnects found nothing.
+fn exiting(why: &str) -> Vec<u8> {
+    let message = format!("the namespace is leaving ({why}): its terminals are ended and nothing will listen here");
+    frame::encode_json(ty::ERROR, 0, &WireError::new(code::EXITING, message))
+}
+
 /// Leaves: the holder gives the namespace's name up at once (the socket goes, the lock is
-/// released), status followers get their last document (`exiting`), and the holder ends the rest
-/// once this brain has gone.
+/// released), every connection hears it (status followers in their last document, `exiting`;
+/// every other in an `ERROR` `exiting`), and the holder ends the rest once this brain has gone.
 async fn end_namespace(srv: &Server, why: &str) -> ! {
     crate::log(&format!("exiting: {why}"));
     // Nothing new is served by a namespace that is leaving: a connection made now waits in the
@@ -83,12 +90,20 @@ async fn end_namespace(srv: &Server, why: &str) -> ! {
     // The holder removes the socket and releases the namespace now, not when this brain has gone:
     // a client after this point finds nothing (ENOENT) and may start a new daemon at once.
     srv.hold.send(&json!({"m": "exit_namespace", "why": why}), &[]);
-    if srv.hub.has_followers() {
-        srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status());
-        let until = Instant::now() + Duration::from_secs(1);
-        while srv.hub.has_followers() && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    let outs: Vec<(u64, Arc<ConnOut>)> = srv.outs.lock().unwrap().iter().map(|(id, o)| (*id, o.clone())).collect();
+    for (id, o) in &outs {
+        if !srv.hub.follows(*id) {
+            // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
+            o.frame(exiting(why));
+            o.close_after_drain();
         }
+    }
+    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status());
+    // Gone once each has its last frame in its socket (it reads it after this process has left);
+    // a peer that isn't reading doesn't keep the namespace past a second.
+    let until = Instant::now() + Duration::from_secs(1);
+    while outs.iter().any(|(_, o)| !o.written_out()) && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     std::process::exit(0);
 }
@@ -971,7 +986,9 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             let _ = srv.accepting.send(false);
             owner::kill_all(&srv.reg).await;
+            // The asker hears it as every other connection will: after its reply.
             reply_ok(&c.out, req, &Empty {});
+            c.out.frame(exiting("stop"));
             c.out.close_after_drain();
             let srv = srv.clone();
             tokio::spawn(async move {

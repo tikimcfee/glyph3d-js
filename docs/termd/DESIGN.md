@@ -400,8 +400,9 @@ new file.
 ## Status as built (2026-11-12)
 
 What the branch has of [Status](#status), and where it departs from it. Protocol 1.1 is whole: the
-daemon announces `proto` `[1, 5]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
-`key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size) and the
+daemon announces `proto` `[1, 6]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
+`key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size, 1.6
+`ERROR` `exiting` when a namespace leaves) and the
 feature `status`.
 
 **The daemon** (`crates/g3d-termd/src/status.rs`, the types in `g3d-wire`'s `Status`):
@@ -447,8 +448,10 @@ feature `status`.
   `status_unfollow` and `ping`; a status-only follower is passive. Leaving (idle exit, `stop`,
   `SIGTERM`) first **stops accepting** (a connection made then waits in the backlog and sees the
   end, never a terminal created in a namespace about to go; `stop` did not do this before), then
-  sends each follower a last document with `exiting: true` and no terminals, closes it, and waits
-  up to 1 s for them to drain.
+  sends each follower a last document with `exiting: true` and no terminals and every other
+  connection `ERROR` `exiting` (protocol 1.6: a bare close read like a crash, and a client rode
+  out its whole reconnect window on it), closes them, and goes once each has that last frame in
+  its socket, a second at most (it waited for the followers to close their own ends).
 - Settings (flags, passed to every brain): `--status-interval-ms` 1000, `--status-min-interval-ms`
   250, `--status-max-interval-ms` 60000, `--status-keepalive-ms` 30000,
   `--status-rate-window-ms` 5000, `--status-errors` 32.
@@ -777,7 +780,8 @@ There is no tmux fallback.
   hung and reset, and a start that failed with "another g3d-termd serves"). A connection that only follows status (or pings) does not count: the relay keeps a
   status connection to every namespace it serves ([Status](#status)), and an empty daemon must
   still be able to leave. Followers get a last `status` event with `daemon.exiting: true`, then
-  the close. The next relay operation starts a fresh namespace. An empty daemon exiting is also the
+  the close; any other connection open when a namespace leaves (`stop`, `SIGTERM`) gets `ERROR`
+  `exiting`, so it knows not to reconnect. The next relay operation starts a fresh namespace. An empty daemon exiting is also the
   natural point where a new binary takes over.
 - **A child exits.** The holder reaps it and tells the brain its status. The brain reads the PTY to
   EOF (so no output is lost), sends `exit` + `closed`, and releases the terminal. The relay's
