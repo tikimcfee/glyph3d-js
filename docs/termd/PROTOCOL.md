@@ -489,6 +489,10 @@ same `seq`, so viewers without scrollback get the history rows pulled back onto 
 screen. Every byte from that `seq` on was produced at the new size. A resize to the current
 size does nothing and sends no event.
 
+Frames: the `size` event (and that `REPAINT`) reach every subscriber, the owner too, before the
+owner's `REPLY`. When the reply comes, the resize is already in the owner's own stream, at its
+`seq`. (A `take` is the other way round: its `REPLY` comes first, then the `size` event.)
+
 A size the emulator can't make room for is `too_large`, and nothing changed: the terminal
 and its PTY keep their size and no event is sent. The same holds wherever a size is set: a
 `take` with `cols`/`rows` that fails so leaves the owner the owner, and a `subscribe` as

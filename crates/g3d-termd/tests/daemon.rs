@@ -1419,3 +1419,45 @@ fn a_create_that_fails_after_its_program_started_leaves_no_program() {
     assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
     assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
 }
+
+/// `resize`'s frames, in the order PROTOCOL.md gives them: every subscriber, the owner too, gets
+/// the `size` event (and, when the resize pulled scrollback onto the screen, the repaint at its
+/// `seq`) before the owner gets its `REPLY`. `take` answers first
+/// (`take_moves_ownership_and_demotes_the_old_owner`).
+#[test]
+fn a_resize_is_in_the_owners_stream_before_its_reply() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    let script = "i=0; while [ $i -lt 15 ]; do echo line $i; i=$((i+1)); done; printf READY; exec sleep 100";
+    create(&mut c, "t", &["sh", "-c", script], 40, 6);
+    let s: SubscribeReply = c.request(sub_req("t", Mode::Raw, Role::Own, None, None)).unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+    let req = c.send_request(Op::Resize(Resize { handle: s.handle, cols: 60, rows: 12 })).unwrap();
+    let mut order = Vec::new();
+    let mut size_seq = None;
+    while !order.contains(&"reply") {
+        let f = c.next_frame().unwrap();
+        match f.ty {
+            ty::REPLY => {
+                let h: ReplyHead = serde_json::from_slice(&f.payload).unwrap();
+                assert!(h.req == req && h.ok, "{h:?}");
+                order.push("reply");
+            }
+            ty::EVENT => {
+                if let Event::Size { cols: 60, rows: 12, seq } = serde_json::from_slice(&f.payload).unwrap() {
+                    size_seq = Some(seq);
+                    order.push("size");
+                }
+            }
+            ty::REPAINT => {
+                let (head, _) = frame::parse_repaint(&f.payload).unwrap();
+                assert_eq!((head.cols, head.rows), (60, 12));
+                assert_eq!(Some(head.seq), size_seq, "the repaint is at the size's seq");
+                order.push("repaint");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["size", "repaint", "reply"]);
+}
