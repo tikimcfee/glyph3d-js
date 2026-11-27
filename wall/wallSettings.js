@@ -48,6 +48,10 @@ export const KNOBS = Object.freeze({
         section: 'canvas', label: 'Background', type: 'color',
         description: 'The canvas colour behind every terminal and group.',
     },
+    renderLoop: {
+        section: 'canvas', label: 'Render loop', type: 'enum', options: ['demand', 'always'],
+        description: "demand draws the canvas only when something changed (input, output, a move) and idles the GPU otherwise; always draws every display frame — a check when something looks stale.",
+    },
     gridShow: {
         section: 'canvas', label: 'Show grid', type: 'bool',
         description: 'Draw the drafting-paper grid on the canvas. Snapping works with the grid hidden too.',

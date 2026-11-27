@@ -97,6 +97,12 @@ export const WALL_CONFIG = Object.freeze({
     // ── the canvas: its colour, the drafting grid, snapping (wallSnap.js, WallPaper.js) ──
     /** The canvas colour, sRGB. */
     background: '#07080b',
+    /**
+     * When the canvas draws: 'demand' — only when something changed (input, a verb, terminal output,
+     * a move; TerminalWall._requestFrame), idle otherwise; 'always' — every display frame, as a check
+     * when something looks stale.
+     */
+    renderLoop: 'demand',
     /** Draw the grid. */
     gridShow: true,
     /** World units between minor lines — the snap step. */

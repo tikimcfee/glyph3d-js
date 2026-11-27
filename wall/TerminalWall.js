@@ -38,6 +38,8 @@ const EDGE_GRAB_PX = 7;
 /** Framing a terminal never magnifies its rows past this line height (CSS px): fit, but capped. */
 const FRAME_MAX_LINE_PX = 28;
 const BORDER_STYLE = { color: 0x3b4352, width: 1.5, intensity: 1 };
+/** Page input that may change what the canvas shows: each asks for a frame (the wall draws on demand). */
+const WAKE_EVENTS = Object.freeze(['pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'pointerout', 'wheel', 'keydown', 'keyup', 'focus', 'blur']);
 /** How long the wall waits for the relay's terminal.recovered reply before giving up on pruning. */
 const RECOVER_REPLY_MS = 15000;
 /**
@@ -150,7 +152,15 @@ export default class TerminalWall {
      *   config: knobs over WALL_CONFIG (also dialable live: wall.config); what the person dialled
      *   (WallStore, per relay) wins over both
      */
-    constructor({ scene, camera, gl, atlas, registry, relayPort, config = {} }) {
+    constructor({ scene, camera, gl, atlas, registry, relayPort, config = {}, requestFrame = () => {} }) {
+        /**
+         * Asks for a frame: the wall draws on demand (r3f's frameloop 'demand', or 'always' by the
+         * `renderLoop` knob). Everything that changes what the canvas shows asks: input on the page,
+         * a verb, a wall state change, and the scene's own systems (terminal output, atlas uploads, a
+         * node moving or showing — SceneSystems); tick() asks again while something animates.
+         * Every request goes through `_requestFrame()`.
+         */
+        this._onRequestFrame = requestFrame;
         /** Terminal ids in arrival order. @type {string[]} */
         this.order = [];
         /** Terminal ids in back-to-front Z-stacking order (the focused or dragged window rises to the end). @type {string[]} */
@@ -213,6 +223,7 @@ export default class TerminalWall {
             terminalHost: assertTerminalHost(this._terminalHost(), 'wall'),
         };
         this.router = new CommandRouter(this.ctx);
+        this.router.use(() => this._requestFrame());   // a verb runs: whatever it changes draws
         registerTerminalCommands(this.router);
         /** termd's state as the relay pushes it (termd/status). */
         this.termd = new TermdStatus();
@@ -238,7 +249,12 @@ export default class TerminalWall {
 
     start() {
         const { scene, atlas, renderer, registry } = this.ctx;
-        this.ctx.sceneSystems = new SceneSystems(scene, atlas, renderer);
+        this.ctx.sceneSystems = new SceneSystems(scene, atlas, renderer, { requestFrame: () => this._requestFrame() });
+        // Any input on the page may change what the canvas shows (hover, a drag, a pan, a key): ask
+        // for a frame before anything acts on it. Capture phase, passive: it never consumes.
+        const wake = () => this._requestFrame();
+        for (const type of WAKE_EVENTS) window.addEventListener(type, wake, { capture: true, passive: true });
+        this._offWake = () => { for (const type of WAKE_EVENTS) window.removeEventListener(type, wake, { capture: true }); };
         this.pointer = new WallPointer(this, this.viewport);
         this.keys = new WallKeys(this);
         this.paper = new WallPaper(scene, renderer);
@@ -298,6 +314,8 @@ export default class TerminalWall {
         this.termd.clear();
         this._offTrace();
         this._offTrace = null;
+        this._offWake();
+        this._offWake = null;
         this._offConsole?.();
         this._offConsole = null;
         this.bridge.dispose();
@@ -327,7 +345,8 @@ export default class TerminalWall {
     }
 
     /** Per frame: track the viewport, ease the camera, lay out names, group frames, the screen-space
-     *  chrome (bar buttons, selection), far-LOD. */
+     *  chrome (bar buttons, selection), far-LOD. Asks for the next frame while something animates
+     *  (a camera ease or wheel glide, wheel lines gliding into a terminal, a fullscreen refit settling). */
     tick(dt, size) {
         if (!this._running) return;
         this.viewport.setView(size.width, size.height);
@@ -344,6 +363,7 @@ export default class TerminalWall {
         this._tickChrome();
         this.ctx.sceneSystems.update(this.viewport.camera, size.height);
         if (this._frameWaiters.length) for (const done of this._frameWaiters.splice(0)) done();
+        if (this.viewport.moving || this.pointer.gliding || this.fullscreen.settling) this._requestFrame();
     }
 
     /**
@@ -353,7 +373,9 @@ export default class TerminalWall {
      * anything else) waits on after changing what the wall shows, in place of a guessed delay.
      * @returns {Promise<void>}
      */
-    nextFrame() { return new Promise((done) => this._frameWaiters.push(done)); }
+    nextFrame() {
+        return new Promise((done) => { this._frameWaiters.push(done); this._requestFrame(); });
+    }
 
     /** Place the DOM chrome that tracks the canvas: the hovered bar's buttons, the selection marks. */
     _tickChrome() {
@@ -373,10 +395,14 @@ export default class TerminalWall {
         this.agents.updateScreenTransforms(v);
     }
 
+    /** Ask for a frame (the canvas draws on demand). */
+    _requestFrame() { this._onRequestFrame(); }
+
     /** Subscribe to state changes (connection, terminal set, focus, names). Returns an unsubscribe. */
     onChange(fn) { this._listeners.add(fn); return () => this._listeners.delete(fn); }
 
     _emit() {
+        this._requestFrame();
         this._pruneMenu();
         for (const fn of this._listeners) { try { fn(); } catch (e) { console.error('[wall] listener threw:', e); } }
     }

@@ -161,6 +161,9 @@ export default class WallPointer {
         this._scroller.step(dt);
     }
 
+    /** Wheel-notch lines are still gliding into a terminal: frames must keep coming. */
+    get gliding() { return this._scroller.gliding; }
+
     /** Cancel any buffered terminal scroll momentum (e.g. when focus moves or a key is typed). */
     cancelScroll() { this._scroller.reset(); }
 

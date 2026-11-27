@@ -6,8 +6,10 @@ import { GlyphProvider } from './context.jsx';
 /**
  * GlyphCanvas — an r3f <Canvas> wired for standard WebGL2 rendering.
  *
- * Uses THREE.WebGLRenderer with antialias and high-performance power preference,
- * supporting >99% of browsers with instant startup and fast vertex-instanced rendering.
+ * Uses THREE.WebGLRenderer with high-performance power preference, supporting >99% of browsers
+ * with instant startup and fast vertex-instanced rendering. No MSAA: glyphs carry their own
+ * coverage (Slug), panels are axis-aligned, and the 4× multisampled drawing buffer at full device
+ * resolution cost the wall 3–4 ms of GPU a frame (M2, 3024×1964: a framed terminal 9.7 → 5.8 ms).
  *
  * Colour is three's standard colour management, as three and r3f default it: colours are given in
  * sRGB, the working space is linear, and the canvas is written in sRGB. There is no tone mapping
@@ -38,7 +40,7 @@ export default function GlyphCanvas({
       gl={(glProps) => {
         const renderer = new THREE.WebGLRenderer({
           ...glProps,
-          antialias: true,
+          antialias: false,
           powerPreference: 'high-performance',
         });
         onRenderer?.(renderer, glProps);

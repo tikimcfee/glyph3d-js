@@ -771,6 +771,9 @@ export default class WallFullscreen {
     }
 
     /** Per frame: a window or dock change re-fits once it has held still for REFIT_SETTLE_MS. @param {number} now */
+    /** A refit is waiting for the area to settle: frames must keep coming until it runs. */
+    get settling() { return !!this._refitAt; }
+
     tick(now) {
         if (!this.state) return;
         const key = areaKey(this.area());

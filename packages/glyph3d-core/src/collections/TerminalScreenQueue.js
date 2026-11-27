@@ -30,19 +30,25 @@ export default class TerminalScreenQueue {
         return (scene && _queues.get(scene)) || null;
     }
 
-    /** @param {import('three').Scene} scene */
-    constructor(scene) {
+    /**
+     * @param {import('three').Scene} scene
+     * @param {() => void} [requestFrame] - asks for a frame when a screen is queued (a render-on-demand
+     *   app draws only when asked)
+     */
+    constructor(scene, requestFrame = () => {}) {
         if (!scene?.isScene) throw new Error(`[TerminalScreenQueue] needs a THREE.Scene, got ${scene?.type ?? scene}`);
         if (_queues.has(scene)) throw new Error('[TerminalScreenQueue] this scene already has one (one SceneSystems per scene)');
         this.scene = scene;
         /** @type {Set<PendingScreen>} */
         this._pending = new Set();
+        this._requestFrame = requestFrame;
         _queues.set(scene, this);
     }
 
     /** Queue a terminal whose screen changed. @param {PendingScreen} grid */
     add(grid) {
         this._pending.add(grid);
+        this._requestFrame();
     }
 
     /** Drop a terminal (it is being disposed). @param {PendingScreen} grid */

@@ -56,7 +56,18 @@ export default class TextureUploads {
         /** @private */ this._flushing = false;
         /** Accounting: bytes queued as rects and the calls they take; GPU copies and the VRAM bytes they moved. */
         this.stats = { rects: 0, rectBytes: 0, copies: 0, copyBytes: 0, grows: 0, flushes: 0 };
+        /** @private who hears that work was queued (a render-on-demand app's frame request) @type {Set<() => void>} */
+        this._onQueued = new Set();
     }
+
+    /**
+     * Hear that texture work was queued — a frame must run to put it on the GPU.
+     * @param {() => void} fn @returns {() => void} removes it
+     */
+    onQueued(fn) { this._onQueued.add(fn); return () => this._onQueued.delete(fn); }
+
+    /** @private */
+    _queued() { for (const fn of this._onQueued) fn(); }
 
     /** @returns {number} ops waiting for the next flush */
     get pending() { return this._ops.length; }
@@ -73,6 +84,7 @@ export default class TextureUploads {
         this._state.set(t, 'fresh');
         t.onUpdate = () => this._uploaded(t);
         t.needsUpdate = true;
+        this._queued();
         return t;
     }
 
@@ -99,6 +111,7 @@ export default class TextureUploads {
         next.needsUpdate = true;
         this._ops.push({ kind: 'copy', from: prev, to: next, rows: prev.image.height });
         this.stats.grows++;
+        this._queued();
         return next;
     }
 
@@ -115,6 +128,7 @@ export default class TextureUploads {
         if (x < 0 || y < 0 || x + w > width || y + h > height) {
             throw new Error(`[TextureUploads] rect ${x},${y} ${w}×${h} outside its ${width}×${height} texture`);
         }
+        this._queued();
         const last = this._ops[this._ops.length - 1];
         if (last?.kind === 'rect' && last.tex === t) {
             if (last.x === x && last.w === w && last.y + last.h === y) { last.h += h; return this._count(t, w, h, false); }   // rows below

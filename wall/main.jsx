@@ -26,12 +26,15 @@ const FONT_CHAIN = fontChain();
 const RELAY_PORT = Number(new URLSearchParams(location.search).get('relay')) || 8080;
 consumeRelayTokenFromLocation(RELAY_PORT, location.hostname);
 
+/** The longest step (s) a frame advances the wall's animations by. */
+const MAX_FRAME_DT = 1 / 30;
+
 /** In-canvas bridge: builds the TerminalWall once and hands it up to the DOM chrome. */
 function Wall({ atlas, onReady }) {
-  const { scene, camera, gl } = useThree();
+  const { scene, camera, gl, invalidate, setFrameloop } = useThree();
   const { registry } = useGridRegistry();
   const ref = useRef(null);
-  if (!ref.current) ref.current = new TerminalWall({ scene, camera, gl, atlas, registry, relayPort: RELAY_PORT });
+  if (!ref.current) ref.current = new TerminalWall({ scene, camera, gl, atlas, registry, relayPort: RELAY_PORT, requestFrame: () => invalidate() });
   useEffect(() => {
     const wall = ref.current;
     wall.start();
@@ -41,13 +44,25 @@ function Wall({ atlas, onReady }) {
     const client = { ctx: wall.ctx, router: wall.router };
     window.__glyphClient = client;
     onReady(wall);
+    // The `renderLoop` knob: draw on demand (the canvas's default) or every display frame.
+    // (setFrameloop restarts r3f's clock: only when the knob actually moved.)
+    let loop = 'demand';
+    const applyLoop = () => {
+      const want = wall.config.renderLoop === 'always' ? 'always' : 'demand';
+      if (want !== loop) setFrameloop((loop = want));
+    };
+    applyLoop();
+    const offLoop = wall.onChange(applyLoop);
     return () => {
+      offLoop();
       wall.stop();
       if (window.__wall === wall) delete window.__wall;
       if (window.__glyphClient === client) delete window.__glyphClient;
     };
   }, []);
-  useFrame((state, dt) => ref.current.tick(dt, state.size));
+  // On demand, the frame after an idle spell carries the whole idle time as its dt: cap it, so an ease
+  // that starts then moves one frame's worth instead of landing at once.
+  useFrame((state, dt) => ref.current.tick(Math.min(dt, MAX_FRAME_DT), state.size));
   return null;
 }
 
@@ -131,6 +146,7 @@ function App() {
         <GlyphCanvas
           atlas={atlas}
           orthographic
+          frameloop="demand"
           camera={{ position: [0, 0, 500], zoom: 4, near: 0.1, far: 2000 }}
           style={{ position: 'absolute', inset: 0 }}
         >

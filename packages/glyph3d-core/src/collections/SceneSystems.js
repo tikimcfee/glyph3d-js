@@ -32,6 +32,11 @@ import TerminalScreenQueue from './TerminalScreenQueue.js';
  *
  * Run `update(camera, viewportHeightPx)` once a frame before the render (terminal screens, then
  * far-LOD's decision); the batches refresh themselves from the scene's onBeforeRender.
+ *
+ * Render on demand: `requestFrame` is called whenever these systems learn the scene changed — a
+ * terminal screen queued, atlas texture work queued, a node moved or joined, anything's shown state
+ * moved. An app that draws only when asked (the wall) passes its frame request here; what changes
+ * outside them (the camera, uniforms, its own chrome) the app asks for itself.
  */
 export default class SceneSystems {
     /**
@@ -40,13 +45,14 @@ export default class SceneSystems {
      *   is flushed at the renderer seam)
      * @param {import('three').WebGLRenderer} renderer - the renderer this scene draws through (the
      *   flat root's seam: its render() is wrapped until dispose)
+     * @param {{ requestFrame?: () => void }} [opts] - requestFrame: asks the app for a frame (see above)
      */
-    constructor(scene, atlas, renderer) {
+    constructor(scene, atlas, renderer, { requestFrame = null } = {}) {
         if (!scene?.isScene) throw new Error(`[SceneSystems] needs a THREE.Scene, got ${scene?.type ?? scene}`);
         if (!atlas) throw new Error('[SceneSystems] needs the glyph atlas (the label batch renders from it)');
         if (typeof renderer?.render !== 'function') throw new Error('[SceneSystems] needs the renderer (the flat root wraps its render())');
         if (typeof atlas._textureUploads?.flush !== 'function') throw new Error('[SceneSystems] needs the atlas\'s TextureUploads (bootGlyphEngine makes it) — its glyph textures upload at this seam');
-        this.transforms = new SceneTransforms(scene);
+        this.transforms = new SceneTransforms(scene, requestFrame);
         this.flatRoot = new FlatRenderRoot(scene);
         const flatRoot = this.flatRoot;
         this._renderer = renderer;
@@ -62,7 +68,8 @@ export default class SceneSystems {
         this.farLod = new GlyphFarLod(scene);
         this.panelBatch = new PanelBatch(scene);
         this.glyphBatch = new GlyphBatch(scene, atlas);
-        this.screens = new TerminalScreenQueue(scene);
+        this.screens = new TerminalScreenQueue(scene, requestFrame ?? undefined);
+        this._offUploads = requestFrame ? uploads.onQueued(requestFrame) : null;
     }
 
     /**
@@ -77,6 +84,7 @@ export default class SceneSystems {
 
     /** Reverse order: hands the renderer's render(), scene.onBeforeRender and scene.updateMatrixWorld back to three. */
     dispose() {
+        this._offUploads?.();
         this.screens.dispose();
         this.glyphBatch.dispose();
         this.panelBatch.dispose();

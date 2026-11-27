@@ -496,8 +496,13 @@ func runTerminal(cfg terminalConfig) {
 	// OUTPUT pump: chunks → coalescer → binary OUTPUT frame. A size change flushes the bytes
 	// written at the old size first, so the display resizes at exactly the right byte.
 	go func() {
-		ticker := time.NewTicker(coalesceInterval)
-		defer ticker.Stop()
+		// Leading edge: bytes after a quiet spell (a keystroke's echo) leave at once; bytes
+		// within coalesceInterval of the last frame wait for the window's end, so a burst is
+		// still at most one frame per interval.
+		timer := time.NewTimer(coalesceInterval)
+		timer.Stop()
+		armed := false
+		var lastSend time.Time
 		var acc []byte
 		accCols, accRows := cfg.cols, cfg.rows
 		flush := func() bool {
@@ -508,6 +513,7 @@ func runTerminal(cfg terminalConfig) {
 				return false
 			}
 			acc = acc[:0]
+			lastSend = time.Now()
 			return true
 		}
 		for {
@@ -521,11 +527,25 @@ func runTerminal(cfg terminalConfig) {
 				}
 				accCols, accRows = c.cols, c.rows
 				acc = append(acc, c.b...)
-				if len(acc) >= 16*1024 && !flush() { // flush promptly under a flood
+				if len(acc) >= 16*1024 { // flush promptly under a flood
+					if !flush() {
+						shutdown()
+						return
+					}
+					continue
+				}
+				if armed {
+					continue // the window's end sends it
+				}
+				if wait := coalesceInterval - time.Since(lastSend); wait > 0 {
+					timer.Reset(wait)
+					armed = true
+				} else if !flush() {
 					shutdown()
 					return
 				}
-			case <-ticker.C:
+			case <-timer.C:
+				armed = false
 				if !flush() {
 					shutdown()
 					return

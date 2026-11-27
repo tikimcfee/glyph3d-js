@@ -69,13 +69,20 @@ const BASE_UPDATE_MATRIX_WORLD = THREE.Object3D.prototype.updateMatrixWorld;
 // property, a string-keyed one ~2×. A hot reload re-running this module keeps the same key.
 const VISIBLE = '_visibleFlag';
 const REACH_GEN = Symbol('reachGeneration'), REACH_ROOT = Symbol('reachRoot'), REACH_SHOWN = Symbol('reachShown');
+const ON_CHANGE = Symbol('transformOnChange');   // on a tracked root: who hears that it changed
 let _showGeneration = 0;
+/** Who hears the show generation move (each SceneTransforms' onChange). @type {Set<() => void>} */
+const _showListeners = new Set();
+function bumpShow() {
+    _showGeneration++;
+    for (const fn of _showListeners) fn();
+}
 Object.defineProperty(THREE.Object3D.prototype, 'visible', {
     get() { return this[VISIBLE]; },
     set(v) {
         const was = this[VISIBLE];
         this[VISIBLE] = v;
-        if (was !== v && was !== undefined) _showGeneration++;
+        if (was !== v && was !== undefined) bumpShow();
     },
     enumerable: true,
     configurable: true,
@@ -118,12 +125,18 @@ export function isTracked(scene) { return /** @type {any} */ (scene)[TRACKED] ==
 function mark(o) {
     if (o[DIRTY]) return;            // its ancestors are flagged already
     o[DIRTY] = true;
-    flagUp(o.parent);
+    if (o.parent === null) o[ON_CHANGE]?.();
+    else flagUp(o.parent);
 }
 
-/** @param {any} p - a tracked node, or null past the root */
-function flagUp(p) {
-    for (; p !== null && !p[SUB]; p = p.parent) p[SUB] = true;
+/** Flags `p` and its ancestors up to the first one flagged; reaching the root (once a walk) tells
+ *  its onChange — unless the flag is the walk's own bookkeeping, not a change.
+ *  @param {any} p - a tracked node, or null past the root  @param {boolean} [notify] */
+function flagUp(p, notify = true) {
+    for (; p !== null && !p[SUB]; p = p.parent) {
+        p[SUB] = true;
+        if (notify && p.parent === null) p[ON_CHANGE]?.();
+    }
 }
 
 /** A node's position or scale: a Vector3 whose component writes mark the node (its OWNER,
@@ -199,10 +212,10 @@ function onChildAdded(e) {
     track(child);
     child[DIRTY] = true;             // a new parent: its world, and its subtree's, are new
     flagUp(child.parent);
-    _showGeneration++;
+    bumpShow();
 }
 
-function onChildRemoved() { _showGeneration++; }
+function onChildRemoved() { bumpShow(); }
 
 /** Instrument a node and its subtree (once per node).  @param {any} o */
 function track(o) {
@@ -234,8 +247,11 @@ export default class SceneTransforms {
     /**
      * @param {THREE.Scene} scene - the scene whose world matrices this keeps; it takes over the
      *   scene's `updateMatrixWorld`
+     * @param {() => void} [onChange] - hears that the scene changed since its last walk: a node
+     *   moved or joined (once per walk), or any object's shown state moved (a render-on-demand app's
+     *   frame request)
      */
-    constructor(scene) {
+    constructor(scene, onChange = null) {
         if (!scene?.isScene) throw new Error('SceneTransforms: needs a THREE.Scene (it takes over scene.updateMatrixWorld)');
         if (Object.prototype.hasOwnProperty.call(scene, 'updateMatrixWorld')) {
             throw new Error('SceneTransforms: this scene\'s updateMatrixWorld is already taken over — dispose the other one first');
@@ -246,6 +262,11 @@ export default class SceneTransforms {
         track(scene);
         /** @type {any} */ (scene)[ALWAYS] = false;   // the root is the walk's own
         scene.updateMatrixWorld = (force) => this.update(force);
+        this._onChange = onChange;
+        if (onChange) {
+            /** @type {any} */ (scene)[ON_CHANGE] = onChange;
+            _showListeners.add(onChange);
+        }
     }
 
     /**
@@ -274,6 +295,10 @@ export default class SceneTransforms {
     /** Hand the scene's matrix update back to three. Tracked nodes stay tracked (a mark is harmless). */
     dispose() {
         delete /** @type {any} */ (this.scene).updateMatrixWorld;
+        if (this._onChange) {
+            delete /** @type {any} */ (this.scene)[ON_CHANGE];
+            _showListeners.delete(this._onChange);
+        }
     }
 }
 
@@ -288,7 +313,7 @@ function walk(o, force, s, origin) {
         o.updateMatrixWorld(true);   // as three's walk always reached it: forced from above
         o[DIRTY] = false;
         o[SUB] = false;
-        flagUp(o.parent);            // and again next walk
+        flagUp(o.parent, false);     // and again next walk (bookkeeping: nothing changed)
         return;
     }
     if (force || o[DIRTY]) {
