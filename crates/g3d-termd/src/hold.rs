@@ -91,6 +91,16 @@ impl Exit {
     }
 }
 
+/// What the holder says of one terminal, for its owner thread.
+#[derive(Clone, Copy, Debug)]
+pub enum Told {
+    /// It reaped the program.
+    Exited(Exit),
+    /// (hold 2.3) What became of the screen sent to be saved at `seq`: kept, or lost because the
+    /// holder had no descriptor for it.
+    Saved { seq: u64, kept: bool },
+}
+
 /// Messages the server acts on: `candidate`, `upgrade_abort`, `commit`, `shutdown`.
 pub type Ctl = mpsc::UnboundedReceiver<Value>;
 
@@ -310,7 +320,7 @@ impl Start {
     }
 
     /// Starts the thread that routes the holder's messages for the brain's life.
-    pub fn spawn_reader(self, exited: Box<dyn Fn(u32, Exit) + Send>) -> (Arc<Hold>, Ctl) {
+    pub fn spawn_reader(self, told: Box<dyn Fn(u32, Told) + Send>) -> (Arc<Hold>, Ctl) {
         let Start { hold, ctl, mut reader, ctl_tx, .. } = self;
         let h = hold.clone();
         std::thread::Builder::new()
@@ -326,9 +336,17 @@ impl Start {
                                 let _ = tx.send(msg);
                             }
                         }
-                        "exited" => {
-                            exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(m))
-                        }
+                        "exited" => told(
+                            m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
+                            Told::Exited(Exit::from_msg(m)),
+                        ),
+                        name @ ("snapshot_kept" | "snapshot_lost") => told(
+                            m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
+                            Told::Saved {
+                                seq: m.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                                kept: name == "snapshot_kept",
+                            },
+                        ),
                         _ => {
                             let _ = ctl_tx.send(msg.body);
                         }
@@ -341,6 +359,13 @@ impl Start {
 }
 
 impl Hold {
+    /// Whether this holder says what became of each screen sent to it to save (hold 2.3:
+    /// `snapshot_kept`, `snapshot_lost`). An older one says nothing, and a screen sent is taken
+    /// as saved.
+    pub fn confirms_saves(&self) -> bool {
+        self.welcome.hold >= [2, 3]
+    }
+
     /// Sends a message. A failed send means the holder is gone, and with it every shell: the
     /// brain has nothing left to serve.
     pub fn send(&self, msg: &Value, fds: &[OwnedFd]) {

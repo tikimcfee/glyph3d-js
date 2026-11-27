@@ -316,6 +316,8 @@ struct Peer {
     out: VecDeque<(Vec<u8>, Vec<Kept>, usize)>,
     eof: bool,
     hello: bool,
+    /// Its hold protocol minor, from its hello: what it understands of what later minors added.
+    hold_minor: u64,
     engine: String,
     last_alive: Instant,
     /// The watchdog sent `SIGABRT` at this time.
@@ -353,6 +355,22 @@ impl Peer {
                 }
             }
         }
+    }
+}
+
+/// Test hook (a build with the `test-hooks` feature, armed with `G3D_TERMD_TEST_HOOKS=1`): while
+/// the file `G3D_TERMD_TEST_HOLDER_FULL_FILE` names exists, every descriptor this holder may have
+/// is taken for the length of each read of a brain's link, so fds that arrive find no room, as
+/// in a holder at its open-file limit.
+#[cfg(feature = "test-hooks")]
+fn test_full_table() -> Vec<OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+    let armed = std::env::var("G3D_TERMD_TEST_HOOKS").as_deref() == Ok("1");
+    match std::env::var_os("G3D_TERMD_TEST_HOLDER_FULL_FILE") {
+        Some(f) if armed && Path::new(&f).exists() => {
+            std::iter::from_fn(|| open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1187,6 +1205,7 @@ impl Holder {
             out: VecDeque::new(),
             eof: false,
             hello: false,
+            hold_minor: 0,
             engine: String::new(),
             last_alive: now,
             aborted: None,
@@ -1294,11 +1313,15 @@ impl Holder {
 
     fn read_peer(&mut self, w: Who) {
         loop {
+            #[cfg(feature = "test-hooks")]
+            let full_table = test_full_table();
             let Some(p) = self.peer(w) else { return };
             if p.eof {
                 return;
             }
             let fill = p.rd.fill(p.sock.as_fd());
+            #[cfg(feature = "test-hooks")]
+            drop(full_table);
             let mut msgs = Vec::new();
             loop {
                 match p.rd.next_msg() {
@@ -1356,9 +1379,23 @@ impl Holder {
                         t.id
                     ));
                 }
+                self.say_saved(w, m, false);
             }
             (name, _) => log(&format!("hold link: {name:?} arrived without its fds (open files: limit {limit})")),
         }
+    }
+
+    /// (hold 2.3) Tells a brain what became of a screen it sent to be saved: kept, or lost for
+    /// want of a descriptor. The brain's word on where a crash would restore a terminal to (the
+    /// status document's `saved_seq`) is then the holder's, not a hope. A brain from before 2.3
+    /// is told nothing: it would log each as a message it doesn't know.
+    fn say_saved(&mut self, w: Who, snapshot: &Value, kept: bool) {
+        let Some(p) = self.peer(w) else { return };
+        if p.hold_minor < 3 {
+            return;
+        }
+        let name = if kept { "snapshot_kept" } else { "snapshot_lost" };
+        p.queue(json!({"m": name, "handle": snapshot.get("handle"), "seq": snapshot.get("seq")}), vec![]);
     }
 
     fn welcome(&self, candidate: bool) -> (Value, Vec<Kept>) {
@@ -1448,6 +1485,7 @@ impl Holder {
                     return;
                 }
                 p.hello = true;
+                p.hold_minor = m.get("hold").and_then(|h| h.get(1)).and_then(Value::as_u64).unwrap_or(0);
                 p.engine = engine.clone();
                 let (msg, f) = self.welcome(w == Who::Candidate);
                 if let Some(p) = self.peer(w) {
@@ -1501,6 +1539,7 @@ impl Holder {
                     if std::mem::take(&mut t.snap_lost) {
                         log(&format!("terminal {}: its screen is saved again", t.id));
                     }
+                    self.say_saved(w, &m, true);
                 }
             }
             "upgrade" if w == Who::Brain => self.start_upgrade(&m),

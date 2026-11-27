@@ -159,7 +159,10 @@ pub fn set_soft_nofile(soft: libc::rlim_t) {
 /// `welcome` carries `trees` (cgroup or session) and `leftovers`; the holder tells the brain
 /// `killed` (a close's report), `leftover` and `leftover_gone`; and the holder's re-exec (`upgrade`
 /// with `holder`, `candidate` with `holder`; `welcome` carries `upgrades` and `upgrade_failed`).
-pub const HOLD: [u64; 2] = [2, 2];
+/// 2.3: the holder answers each `snapshot` with `snapshot_kept` or `snapshot_lost` (it had no
+/// descriptor for it), to a brain whose `hello` says 2.3 or later; a brain of 2.3 under an
+/// older holder hears neither and takes a screen it sent as saved, as every brain did before.
+pub const HOLD: [u64; 2] = [2, 3];
 
 /// Bytes per terminal in the `seq_marks` page: one little-endian `u64`, the terminal's `seq`
 /// after the brain's latest read.

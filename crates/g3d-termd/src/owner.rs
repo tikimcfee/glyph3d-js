@@ -26,7 +26,7 @@ use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -252,6 +252,12 @@ pub enum TermOp {
     Detach,
     /// The holder reaped the program.
     Exited(Exit),
+    /// (hold 2.3) The holder's word on a screen this thread sent it to save at `seq`: kept, or
+    /// lost for want of a descriptor.
+    Saved {
+        seq: u64,
+        kept: bool,
+    },
     /// An upgrade's cut: stop reading the PTY and hand the terminal over in a blob, made a
     /// libghostty snapshot when the candidate's engine is ours, else a VT repaint.
     Cut {
@@ -628,6 +634,12 @@ struct Owner {
     /// The `seq` of the newest snapshot handed to the holder, and when.
     snap_seq: u64,
     last_snap: Instant,
+    /// The `seq` of the newest one the holder is known to keep (`u64::MAX`: none yet): where a
+    /// crash now would bring the terminal back to, and the status document's `saved_seq`.
+    kept_seq: u64,
+    /// Screens sent to a holder that says what became of each (hold 2.3) and has not yet:
+    /// `(seq, bytes)`.
+    unconfirmed: VecDeque<(u64, u64)>,
     /// An upgrade's cut: the PTY is not read and nothing changes until `Resume`.
     cut: bool,
     /// `kill` was asked at this time; `finish` follows the holder's `exited`.
@@ -935,6 +947,8 @@ impl Owner {
             // later crash restores the same stale snapshot and reports the same loss again.
             snap_seq: if fresh || restored == Restored::Exact { seq } else { u64::MAX },
             last_snap: Instant::now(),
+            kept_seq: if fresh || restored == Restored::Exact { seq } else { u64::MAX },
+            unconfirmed: VecDeque::new(),
             cut: false,
             killing: None,
             kill_replies: Vec::new(),
@@ -950,7 +964,7 @@ impl Owner {
         {
             let st = &o.tref.stats;
             st.snapshot_bytes.store(snap_sizes.iter().sum(), SeqCst);
-            st.saved_seq.store(o.snap_seq, SeqCst);
+            st.saved_seq.store(o.kept_seq, SeqCst);
             let mut slow = st.slow.lock().unwrap();
             slow.pwd.clone_from(&o.pwd);
             slow.unseen = unseen;
@@ -996,15 +1010,52 @@ impl Owner {
         let input = if handoff { self.input.as_slice() } else { &[] };
         let fd = blob::write(kind, handoff, self.seq, &self.reg.cfg.engine, &self.tref.id, &raw, input)
             .map_err(|e| format!("blob: {e}"))?;
-        self.snap_sizes = [fd_len(&fd), self.snap_sizes[0]];
-        self.tref.stats.snapshot_bytes.store(self.snap_sizes.iter().sum(), SeqCst);
+        let size = fd_len(&fd);
         self.reg
             .hold
             .send(&json!({"m": "snapshot", "handle": self.tref.handle, "seq": self.seq, "handoff": handoff}), &[fd]);
         self.snap_seq = self.seq;
-        self.tref.stats.saved_seq.store(self.snap_seq, SeqCst);
         self.last_snap = Instant::now();
+        if self.reg.hold.confirms_saves() {
+            // The holder says what became of it (`Saved`); until then the terminal is saved
+            // where it was. A holder with no descriptor to spare keeps the screen it had.
+            self.unconfirmed.push_back((self.seq, size));
+        } else {
+            self.saved(self.seq, size);
+        }
         Ok(())
+    }
+
+    /// The holder keeps the screen saved at `seq`: a crash now restores the terminal there.
+    fn saved(&mut self, seq: u64, size: u64) {
+        self.snap_sizes = [size, self.snap_sizes[0]];
+        self.tref.stats.snapshot_bytes.store(self.snap_sizes.iter().sum(), SeqCst);
+        self.kept_seq = seq;
+        self.tref.stats.saved_seq.store(seq, SeqCst);
+    }
+
+    /// The holder's word on the screen sent at `seq` (hold 2.3).
+    fn confirmed(&mut self, seq: u64, kept: bool) {
+        let Some(at) = self.unconfirmed.iter().position(|(s, _)| *s == seq) else { return };
+        let (_, size) = self.unconfirmed.remove(at).expect("in range");
+        if kept {
+            return self.saved(seq, size);
+        }
+        // Not saved: this seq is due again at the next interval, and the status document goes on
+        // saying where a crash would really restore to.
+        if self.snap_seq == seq {
+            self.snap_seq = self.kept_seq;
+        }
+        let was = match self.kept_seq {
+            u64::MAX => "it has none of this terminal's".to_owned(),
+            k => format!("it keeps the one at seq {k}"),
+        };
+        let message = format!(
+            "its screen at seq {seq} could not be saved: the holder has no descriptor left for it ({was}); \
+             a crash now restores from there"
+        );
+        crate::log(&format!("terminal {}: {message}", self.tref.id));
+        self.reg.errors.record("unsaved", Some(&self.tref.id), message);
     }
 
     fn cols_rows(&self) -> (u16, u16) {
@@ -1874,6 +1925,10 @@ impl Owner {
                 }
                 true
             }
+            TermOp::Saved { seq, kept } => {
+                self.confirmed(seq, kept);
+                true
+            }
             TermOp::Cut { snapshot } => {
                 self.cut_paste();
                 self.flush_input();
@@ -2309,7 +2364,12 @@ impl Owner {
     fn refuse(&self, cmd: Cmd) {
         if !matches!(
             cmd.op,
-            TermOp::Detach | TermOp::Input(_) | TermOp::Exited(_) | TermOp::Resume | TermOp::Cut { .. }
+            TermOp::Detach
+                | TermOp::Input(_)
+                | TermOp::Exited(_)
+                | TermOp::Saved { .. }
+                | TermOp::Resume
+                | TermOp::Cut { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
             reply_err(&cmd.out, cmd.req, code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id));

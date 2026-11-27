@@ -1019,7 +1019,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   quiet between keepalives, every interval while output flows, a rate crossing zero, one burst of
   output one change (not a window of them); a status-only follower doesn't hold an idle daemon and
   gets its `exiting` document (`exit_reason` `idle`; an ordinary document has no such key), by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
-  crash and an upgrade counted in the next brain's document);
+  crash and an upgrade counted in the next brain's document; `saved_seq` staying at the screen the
+  holder keeps while a test hook leaves the holder no descriptor for a newer one, an `unsaved`
+  error naming the terminal, and a crash then losing exactly `seq − saved_seq`);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;

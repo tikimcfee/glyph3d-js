@@ -3,7 +3,7 @@
 //! the upgrade handoff. No terminal state lives here (DESIGN.md, "Threading").
 
 use crate::env;
-use crate::hold::{self, Exit, Hold};
+use crate::hold::{self, Hold, Told};
 use crate::out::ConnOut;
 use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef, reply_err, reply_ok};
 use crate::status::{self, Hub};
@@ -383,13 +383,17 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
     }
     let to_owner = {
         let reg = reg.clone();
-        move |h: u32, e: Exit| {
+        move |h: u32, told: Told| {
+            let op = match told {
+                Told::Exited(e) => TermOp::Exited(e),
+                Told::Saved { seq, kept } => TermOp::Saved { seq, kept },
+            };
             if let Some(t) = reg.by_handle(h) {
-                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Exited(e), done: None });
+                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op, done: None });
             }
         }
     };
-    start.wait_go(&to_owner);
+    start.wait_go(&|h, e| to_owner(h, Told::Exited(e)));
     reg.go();
     let listener = std::os::unix::net::UnixListener::from(std::mem::replace(&mut start.listener, dup_null()));
     let (hold, ctl) = start.spawn_reader(Box::new(to_owner));

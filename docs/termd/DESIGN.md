@@ -35,7 +35,10 @@ What exists on branch `termd`, and where it departs from the plan below:
   descriptor or thread left for one (the orphaned-create test), and one of another is asked of the
   holder while every descriptor the brain may have is taken (the lost-PTY test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
-  a brain reports (the cross-engine handoff test); `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
+  a brain reports (the cross-engine handoff test); while the file `G3D_TERMD_TEST_HOLDER_FULL_FILE`
+  names exists, the holder's descriptor table is full for each read of its brain's link (the
+  unsaved-screen test; `g3d-hold`'s own `test-hooks` feature, which `g3d-termd`'s turns on);
+  `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
   candidate die 100 ms after it says `ready` (the died-after-commit test); `G3D_TERMD_TEST_RECORD_MAJOR_FILE`
   makes `--check-holder-record` read only the next record format (the incompatible-record test). The
@@ -130,7 +133,11 @@ stored blobs newest first), `terms_done`, `go`, `spawned`, `exited`, `candidate`
 `kill`, `release`, `snapshot` (fd: the blob), `alive`, `upgrade`, `upgrade_cancel`, `handoff_done`,
 `ready`, `upgrade_abort`, `exit_namespace`. Hold 2.2 adds `killed` (a close's report), `leftover`
 and `leftover_gone`, `welcome`'s `trees`, `leftovers`, `upgrades` and `upgrade_failed`, and
-`upgrade` and `candidate` with `holder` (its re-exec).
+`upgrade` and `candidate` with `holder` (its re-exec). Hold 2.3 adds the holder's answer to each
+`snapshot`: `snapshot_kept` or `snapshot_lost` (no descriptor for it), with the terminal's handle
+and the screen's `seq`. A minor only adds: the holder sends them to a brain whose `hello` says 2.3
+or later, and a 2.3 brain under an older holder (a brain upgraded before its holder) hears
+neither and takes a screen it sent as saved, as before.
 
 **Saving and restoring screens.**
 
@@ -1179,9 +1186,16 @@ fail there, which ended whichever process was reading:
   next brain restored a terminal nobody had been told of. With one or two descriptors free it is
   the owner thread's wake that fails, and with three a terminal starts (macOS: a PTY and a pipe).
 - **The holder, handed a saved screen.** It keeps the screens it had, says so once per terminal in
-  its log, and says when one is saved again. Before, it dropped the brain's link. Until that next
-  save lands the status document's `saved_seq` is ahead of what the holder holds: the brain can't
-  tell that a screen it sent found no room.
+  its log, and says when one is saved again. Before, it dropped the brain's link. It also tells
+  the brain (hold 2.3, `snapshot_lost`; `snapshot_kept` for every one it does keep), and the
+  brain's `saved_seq` is that answer: it moves when the holder says it holds the screen, not when
+  the brain sends one. So the status document goes on saying where a crash would really restore
+  the terminal to, an `unsaved` error names the terminal, and the owner thread tries again at
+  each interval. (For a round the document ran ahead: the brain could not tell that a screen it
+  sent had found no room.) Gate: `tests/status.rs`, a test hook that fills the holder's table for
+  each read of the link while a file exists; `saved_seq` stays at the kept screen through
+  several intervals, a crash then loses exactly `seq − saved_seq`, and with room again the next
+  screen is kept.
 - **A starting brain, handed the listener or a terminal.** It can't serve without them: it says
   which and exits, and the holder's count of failed starts and `brain_failed` take it from there.
   A brain at its start holds more than one that has settled: each terminal's PTY, its two saved

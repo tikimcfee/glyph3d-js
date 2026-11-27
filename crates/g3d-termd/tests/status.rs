@@ -376,3 +376,92 @@ fn a_brain_crash_and_an_upgrade_are_in_the_next_brains_status() {
     assert_eq!((b.last_start.restored.exact, b.last_start.unseen), (1, 0));
     assert_eq!(doc.terminals[0].restored.as_deref(), Some("exact"));
 }
+
+/// `saved_seq` is the holder's word, not the brain's hope. A holder with no descriptor to spare
+/// can't take a screen the brain sends it to save: the kernel closes it on the way, and the
+/// holder keeps the one it had. It tells the brain so (hold 2.3: `snapshot_kept`,
+/// `snapshot_lost`), and the status document goes on saying where a crash would really bring the
+/// terminal back to. It used to say the newer `seq` from the moment the brain sent the screen. A
+/// test hook fills the holder's table for each read of the link while a file exists.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn saved_seq_is_the_holders_word_when_it_cannot_keep_a_screen() {
+    use std::os::unix::process::CommandExt;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, dir| {
+        cmd.env("G3D_TERMD_TEST_HOLDER_FULL_FILE", dir.join("holder-full"));
+        // A small table, so filling it for a read is quick.
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: 256, rlim_max: 256 };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let full = d.dir.join("holder-full");
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    create(&mut c, "t", &["sh", "-c", "echo one; read x; echo two; exec sleep 100"], 80, 24);
+    let s: SubscribeReply = c.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let term = |c: &mut Client| c.request::<StatusReply>(Op::Status).unwrap().status.terminals.remove(0);
+    let until = Instant::now() + Duration::from_secs(20);
+    let first = loop {
+        let t = term(&mut c);
+        if t.seq > 0 && t.saved_seq == Some(t.seq) {
+            break t.seq;
+        }
+        assert!(Instant::now() < until, "the first screen was never saved\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // The holder has no descriptor for the next one.
+    std::fs::write(&full, b"").unwrap();
+    c.input(s.handle, b"\r").unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while term(&mut c).seq == first {
+        assert!(Instant::now() < until, "the program never printed again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Several intervals of trying: `saved_seq` never moves past the screen the holder keeps.
+    let watch = Instant::now() + Duration::from_millis(1500);
+    let mut now = term(&mut c);
+    while Instant::now() < watch {
+        now = term(&mut c);
+        assert_eq!(now.saved_seq, Some(first), "saved_seq ran ahead of the holder (seq {})\n{}", now.seq, d.log());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(now.seq > first);
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    let unsaved = st.errors.iter().find(|e| e.code == "unsaved").unwrap_or_else(|| panic!("{:?}", st.errors));
+    assert_eq!(unsaved.id.as_deref(), Some("t"));
+    assert!(unsaved.count >= 2, "it tried again each interval: {unsaved:?}");
+    let log = d.log();
+    assert_eq!(log.matches("no descriptor left to keep its saved screen").count(), 1, "the holder says it once\n{log}");
+
+    // And that is where a crash brings it back to: what the document said was unsaved is the loss.
+    unsafe { libc::kill(c.welcome.pid.unwrap() as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    let t = term(&mut c);
+    assert_eq!(
+        (t.restored.as_deref(), t.unseen, t.seq),
+        (Some("snapshot"), Some(now.seq - first), now.seq),
+        "{}",
+        d.log()
+    );
+
+    // With room again, the next interval's screen is kept, and the document says so.
+    std::fs::remove_file(&full).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let t = term(&mut c);
+        if t.saved_seq == Some(t.seq) {
+            break;
+        }
+        assert!(Instant::now() < until, "the screen was not saved once the holder had room: {t:?}\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(d.log().contains("its screen is saved again"), "{}", d.log());
+}
