@@ -1033,6 +1033,11 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   `PATH` holding `.` finding a program in the caller's directory) and `g3d env`'s tags, and the
   socket path the
   same from `env -i` as from a desktop environment. Cap the build: `CARGO_BUILD_JOBS=8` (`.cargo/config.toml`).
+  One file there is a measurement, not a gate, and runs only by name (`tests/shared_socket.rs`): how
+  long a quiet terminal's frame waits behind N `yes` floods that share its connection, at a set
+  reading pace, beside the same terminal on a connection of its own. It prints a table and takes
+  every core for about two minutes, so run it on a quiet machine:
+  `cargo test --features g3d-termd/test-hooks -p g3d-termd --test shared_socket -- --ignored --nocapture`.
   ```
   tools/termd-vendor.sh         # make termd runs it: libghostty-vt + Zig, verified, into vendor/
   cargo test --workspace --features g3d-termd/test-hooks
