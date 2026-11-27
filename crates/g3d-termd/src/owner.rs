@@ -2005,7 +2005,6 @@ impl Owner {
         if self.subs[i].view.take().is_some() {
             self.push_live_repaint(i, 0);
         }
-        self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
         let held = self.pasting.as_ref().map_or(0, |p| p.held.len());
         if self.input.len() + held + bytes.len() > self.reg.cfg.input_max {
             let msg = format!(
@@ -2017,6 +2016,9 @@ impl Owner {
             self.reg.errors.record(code::INPUT_FULL, Some(&self.tref.id), msg.clone());
             return Err((code::INPUT_FULL, msg));
         }
+        // Counted once it is taken: input refused above never reaches the program, and is no
+        // part of the terminal's input rate (the status document's `in_bps`).
+        self.tref.stats.in_bytes.fetch_add(bytes.len() as u64, SeqCst);
         match self.pasting.as_mut() {
             // A paste is streaming: this follows it.
             Some(p) => {
