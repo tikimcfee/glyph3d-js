@@ -550,8 +550,19 @@ fn lossy_subscriber_that_falls_behind_is_resynced() {
     let mut seen = Seen::default();
     read_until(&mut c, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
     c.input(s.handle, b"\r").unwrap();
-    // Don't read for a while: the queue passes 4 MiB.
-    std::thread::sleep(Duration::from_secs(3));
+    // Don't read until the queue has passed 4 MiB and termd has dropped it: seen in the status
+    // document from another connection, not assumed from a wait (a loaded machine floods slowly).
+    let mut w = d.client();
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let st = w.request::<StatusReply>(Op::Status).unwrap().status;
+        if st.terminals[0].subscribers.iter().any(|s| s.lagging) {
+            break;
+        }
+        assert!(Instant::now() < until, "a subscriber that reads nothing never lagged: {:?}", st.terminals[0]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(w);
     read_until(&mut c, &mut seen, 60, |s| {
         contains(&s.output[s.output.len().saturating_sub(16)..], b"DONE")
             || s.repaints.len() > 1
