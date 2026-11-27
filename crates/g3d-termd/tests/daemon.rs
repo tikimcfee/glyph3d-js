@@ -1461,3 +1461,33 @@ fn a_resize_is_in_the_owners_stream_before_its_reply() {
     }
     assert_eq!(order, ["size", "repaint", "reply"]);
 }
+
+/// Events are for whoever is subscribed when they happen: a bell rung before the first
+/// subscriber is heard by nobody and is not kept for it (PROTOCOL.md, "Events"), where the
+/// terminal's state (`modes`) is told to every new subscriber. The one after it is heard.
+#[test]
+fn a_bell_before_the_first_subscriber_is_not_kept_for_it() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    create(&mut c, "t", &["sh", "-c", r"printf '\a\aRUNG'; read x; printf '\aAGAIN'; exec sleep 100"], 40, 5);
+    // The first bells are rung, and parsed, before anyone subscribes.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cap: CaptureReply =
+            c.request(Op::Capture(Capture { id: "t".into(), format: None, history_rows: None, unwrap: None })).unwrap();
+        if cap.text.contains("RUNG") {
+            break;
+        }
+        assert!(Instant::now() < until, "the program never rang: {:?}", cap.text);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let s = subscribe(&mut c, "t", Role::Attach, None);
+    let mut seen = Seen::default();
+    read_until(&mut c, &mut seen, 10, |s| s.trace.iter().any(|t| t == "modes"));
+    c.input(s.handle, b"\r").unwrap();
+    read_until(&mut c, &mut seen, 10, |s| contains(&s.output, b"AGAIN") && s.events.contains(&Event::Bell));
+    let bells = seen.events.iter().filter(|e| **e == Event::Bell).count();
+    assert_eq!(bells, 1, "only the bell rung while subscribed: {:?}", seen.trace);
+    let at = |what: &str| seen.trace.iter().position(|t| t == what).unwrap();
+    assert!(at("modes") < at("bell"), "the state came first, the bell when it rang: {:?}", seen.trace);
+}

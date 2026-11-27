@@ -512,7 +512,8 @@ shows the terminal in its top-left corner, and a smaller one cuts it off.
 Sends this subscriber a fresh `REPAINT`, ordered in its stream like any output: the
 repaint is built at the current `seq`, after every `OUTPUT` the subscriber has already
 been sent. Useful when a client has lost its own screen (a reloaded page). `mode: "raw"`
-only.
+only. A client never needs one to start or to catch up: `subscribe` (so a reconnect too) and a
+`lagged` resync each send a `REPAINT` already, and asking for another draws the screen twice.
 
 ### `view`
 
@@ -1016,7 +1017,7 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `size` | `cols`, `rows`, `seq` | the owner resized; bytes from `seq` on are at the new size |
 | `title` | `title` | the program set its title (OSC 0 or 2); also sent when you subscribe |
 | `modes` | `alt`, `mouse`, `mouse_sgr`, `bracketed_paste`, `app_cursor`, `focus` (all bool) | any of these changed; also sent when you subscribe and after a resync. `mouse` is true when the program asked for any mouse reporting (1000, 1002 or 1003) |
-| `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many |
+| `bell` | | the program rang the bell: one event for the BELs in one read of its output, however many. A nudge, not state: it reaches who is subscribed then, and is not kept for a later subscriber |
 | `pwd` | `pwd` | the program reported its directory (OSC 7); also sent when you subscribe |
 | `role` | `role` | your role changed (another client took ownership) |
 | `lagged` | `dropped` (bytes), `seq` | you fell behind and were resynced (see [Flow control](#flow-control)) |
@@ -1033,6 +1034,11 @@ whole; `busy`: an `INPUT` dropped during an upgrade's handoff) plus one of its o
 | code | meaning |
 |---|---|
 | `panic` | the terminal failed inside termd and is closing |
+
+Events are for whoever is subscribed when they happen. What happened before a subscription
+began reaches it only as state: a new subscriber is told the terminal's `modes`, `title` and
+`pwd` ([`subscribe`](#subscribe)), and nothing of what came and went, so a bell a program rings
+between its `create` and the first `subscribe` is heard by nobody (`create` does not subscribe).
 
 Clients must ignore events they don't know.
 
@@ -1086,6 +1092,14 @@ the daemon. Each subscription has a queue of the frames termd has yet to write t
   subscribers keep their own lossy queues. An owner that stops reading holds the program
   back until it reads again, unsubscribes, or someone `take`s the terminal (which makes
   it lossy).
+
+The queues are per subscription; the socket is per connection. Frames of every subscription on
+one connection are written in the order they were queued, so a connection that is slow to read
+delays all of its terminals together, and several blocked floods on it (each may hold its 1 MiB)
+go out ahead of a quiet terminal's next frame. A client that wants its terminals independent of
+each other gives each its own connection (the glyph3d relay's adapters do), and an owner that
+would rather drop than be held back subscribes `flow: "lossy"`: owning the size doesn't require
+`block`.
 
 ## Restarts (1.1)
 
