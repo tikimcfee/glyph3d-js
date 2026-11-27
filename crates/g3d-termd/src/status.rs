@@ -588,8 +588,9 @@ fn encode_event(doc: &Status) -> Arc<[u8]> {
     Arc::from(serde_json::to_vec(&ev).expect("status serializes"))
 }
 
-/// What "changed" compares: every field but the sampled gauges (the time, RSS, memory, the
-/// snapshot store's size) and the rates, which count only as whether they are zero.
+/// What "changed" compares: every field but the sampled gauges (the time, RSS, a terminal's
+/// memory and history rows, the snapshot store's size) and the rates, which count only as
+/// whether they are zero.
 pub fn change_key(doc: &Status) -> u64 {
     let mut d = doc.clone();
     d.at = 0;
@@ -602,7 +603,10 @@ pub fn change_key(doc: &Status) -> u64 {
     for t in &mut d.terminals {
         // A gauge: a shell's commands come and go.
         t.processes = None;
+        // Gauges, sampled together about once a second: the sample that follows a burst of
+        // output is not a reason for a document of its own.
         t.memory = TermMemory::default();
+        t.scrollback_rows = 0;
         t.out_bps = u64::from(t.out_bps > 0);
         t.in_bps = u64::from(t.in_bps > 0);
         for s in &mut t.subscribers {

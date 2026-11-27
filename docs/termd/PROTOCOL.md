@@ -821,8 +821,8 @@ Reply: `{"req": 13, "ok": true, "status": {…}}`, the document below.
 `interval_ms` is clamped to 250–60000; default 1000; the daemon's settings may move all three),
 then sends an `EVENT` `status` on stream 0 at once, and again whenever the document has changed,
 no sooner than the interval after the previous one. Changes are any field except the sampled
-gauges (`at`, `rss`, `memory`, `snapshots.bytes`, a subscriber's `queued`, the `*_bps` rates, a
-terminal's `processes` and a leftover's `processes`), or
+gauges (`at`, `rss`, a terminal's `memory` and `scrollback_rows`, `snapshots.bytes`, a subscriber's
+`queued`, the `*_bps` rates, a terminal's `processes` and a leftover's `processes`), or
 a rate crossing zero; an interval in which any terminal produced output or took input counts as a
 change, so a moving rate stays current. A rate still decaying over its 5 s window after the bytes
 stopped is not a change until it reaches zero (one burst of output costs a document or two, not

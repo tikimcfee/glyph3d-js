@@ -497,3 +497,47 @@ fn saved_seq_is_the_holders_word_when_it_cannot_keep_a_screen() {
     }
     assert!(d.log().contains("its screen is saved again"), "{}", d.log());
 }
+
+/// No document is sent for gauges alone. A terminal's history rows and memory are sampled
+/// together about once a second, and memory was a gauge while `scrollback_rows` counted as a
+/// change: the sample that came after a burst of output pushed a document of its own, up to a
+/// second and a half after the output, whenever the count had moved. (It is what made the
+/// throttling gate above fail on a busy machine: `.terminals[1].scrollback_rows: 13977 ->
+/// 13945`, 268 ms after the rate had reached zero.) Here a terminal prints fifty lines at a
+/// keystroke, six times; every document a follower gets differs from the one before it in
+/// something that is not a gauge.
+#[test]
+fn no_document_is_sent_for_gauges_alone() {
+    let d =
+        Daemon::start_with(&["--idle-exit", "0", "--status-rate-window-ms", "300", "--snapshot-interval-ms", "100"]);
+    let mut c = d.client();
+    create(&mut c, "t", &["sh", "-c", "while read line; do seq 1 50; done"], 40, 5);
+    let s: SubscribeReply = c.request(sub_req("t", Mode::None, Role::Attach, None, None)).unwrap();
+    let mut f = d.client();
+    assert_eq!(follow(&mut f, Some(250)), 250);
+    let (_, mut prev) = next_status(&mut f);
+    // What a document may differ in without that being a reason to send it.
+    let gauge = |path: &str| {
+        let field = path.split(": ").next().unwrap_or(path);
+        [".at", ".rss", ".bytes", ".resident", ".compressed", ".queued", ".processes", ".scrollback_rows"]
+            .iter()
+            .any(|g| field.ends_with(g))
+            // A rate is a reason only as it leaves or reaches zero.
+            || ((field.ends_with("_bps")) && !path.contains(": 0 ->") && !path.ends_with("-> 0"))
+    };
+    let mut sent = 0;
+    for burst in 0..6 {
+        c.input(s.handle, b"\r").unwrap();
+        for (_, doc) in statuses_for(&mut f, 2.2) {
+            let diff = differing(&prev, &doc);
+            assert!(
+                diff.iter().any(|p| !gauge(p)),
+                "burst {burst}: a document that differs from the one before it only in gauges: {diff:?}"
+            );
+            prev = doc;
+            sent += 1;
+        }
+    }
+    assert!(sent >= 12, "only {sent} documents for six bursts: the follower was not following");
+    assert!(prev.terminals[0].scrollback_rows > 200, "the bursts left history: {}", prev.terminals[0].scrollback_rows);
+}

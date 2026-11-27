@@ -1888,9 +1888,12 @@ terminals, then asks each one for its state, then polls. The shape is PROTOCOL.m
 - The brain builds the document once per tick and sends the same bytes to every follower. One
   serialization serves every client, at any number of clients.
 - A push happens when something changed since the last one, and no sooner than the follower's
-  interval (default 1 s). "Changed" means any field except the sampled gauges (RSS, memory,
-  rates) changed, or a rate crossed zero; while any terminal is producing output, every interval
-  counts as changed so its rate stays live. When nothing happens, a keepalive every 30 s carries
+  interval (default 1 s). "Changed" means any field except the sampled gauges (RSS, a terminal's
+  memory and history rows, rates) changed, or a rate crossed zero; while any terminal is producing
+  output, every interval counts as changed so its rate stays live. (History rows were not a gauge
+  at first, though an owner thread samples them with the memory, about once a second: the sample
+  after a burst of output then pushed a document of its own, up to a second and a half after the
+  output had ended. The document sent when the rate reaches zero carries the final count.) When nothing happens, a keepalive every 30 s carries
   fresh gauges. A quiet daemon therefore sends nothing but keepalives.
 - RSS of the holder and the brain comes from `/proc/<pid>/statm` on Linux and `proc_pidinfo` on
   macOS (a `cfg` seam).
