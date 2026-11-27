@@ -335,6 +335,57 @@ mod tests {
         assert!(matches!(d.next_frame(), Err(FrameError::TooLarge { len: 17, max: 16 })));
     }
 
+    /// Every error code this crate names is in PROTOCOL.md's table for the way it is sent: in a
+    /// request's `REPLY`, in an `ERROR` frame, or only in an `error` event. The three groups are
+    /// the `code` module's own, read from its source, so a code added there and not to the spec
+    /// (or filed under the wrong heading there) fails here.
+    #[test]
+    fn protocol_md_lists_every_error_code_where_it_is_sent() {
+        let src = include_str!("msg.rs");
+        let module = &src[src.find("pub mod code {").expect("the code module")..];
+        let module = &module[..module.find("\n}\n").expect("its end")];
+        let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
+        for line in module.lines().map(str::trim) {
+            if line.starts_with("// Connection-level") || line.starts_with("// `error` events only") {
+                groups.push(Vec::new());
+            }
+            if let Some(rest) = line.strip_prefix("pub const ") {
+                groups.last_mut().unwrap().push(rest.split('"').nth(1).expect("a string constant"));
+            }
+        }
+        assert_eq!(groups.len(), 3, "request codes, then connection codes, then event-only codes: {groups:?}");
+
+        let spec = include_str!("../../../docs/termd/PROTOCOL.md");
+        // The codes of the first `| code | … |` table after `heading`.
+        let table = |heading: &str| -> Vec<&str> {
+            let at = spec.find(heading).unwrap_or_else(|| panic!("PROTOCOL.md has no {heading:?}"));
+            spec[at..]
+                .lines()
+                .skip_while(|l| !l.starts_with("| code |"))
+                .skip(2)
+                .take_while(|l| l.starts_with("| `"))
+                .map(|l| l.split('`').nth(1).expect("a code in backticks"))
+                .collect()
+        };
+        let tables = [
+            ("request", table("Error codes, the same for every op:")),
+            ("connection", table("## Errors and closing")),
+            ("event-only", table("The `error` event's codes are")),
+        ];
+        for ((what, table), codes) in tables.iter().zip(&groups) {
+            assert!(!table.is_empty(), "PROTOCOL.md's {what} error table was not found");
+            for c in codes {
+                assert!(table.contains(c), "PROTOCOL.md's {what} error table lacks `{c}`: it has {table:?}");
+            }
+            for c in table {
+                assert!(
+                    groups.iter().flatten().any(|k| k == c),
+                    "PROTOCOL.md's {what} table has `{c}`, no code of ours"
+                );
+            }
+        }
+    }
+
     /// `json_len` is the payload `encode_json` writes, for every character JSON escapes: what a
     /// sender compares with `max_frame`. The text's own length is not that size.
     #[test]

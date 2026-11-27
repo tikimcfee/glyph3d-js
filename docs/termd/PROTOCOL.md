@@ -249,6 +249,7 @@ Error codes, the same for every op:
 | `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
+| `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
 
 ### `create`
 
@@ -1021,12 +1022,12 @@ every subscriber of the terminal, including `mode: "none"`, in order with its
 | `status` | the status document | (1.1) on stream 0, to a connection that asked with `status_follow` |
 | `upgrade_failed` | `message` | (1.1) on stream 0, to the connection that asked for an `upgrade` that did not happen |
 
-The `error` event's codes are the request codes above (`busy`: an `INPUT` dropped during an
-upgrade's handoff) plus two of its own:
+The `error` event's codes are the request codes above (`input_full`: the program hasn't read
+its earlier input and the daemon's input buffer for it is full, so this `INPUT` was dropped
+whole; `busy`: an `INPUT` dropped during an upgrade's handoff) plus one of its own:
 
 | code | meaning |
 |---|---|
-| `input_full` | the program hasn't read its earlier input and the daemon's input buffer for it is full (16 MiB by default); this `INPUT` was dropped whole |
 | `panic` | the terminal failed inside termd and is closing |
 
 Clients must ignore events they don't know.

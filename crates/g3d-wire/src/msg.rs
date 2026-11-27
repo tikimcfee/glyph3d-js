@@ -96,6 +96,9 @@ pub mod code {
     /// (1.5) A chunk of a streamed paste termd ended because its writer sent no next chunk within
     /// the paste timeout (`--paste-timeout-ms`).
     pub const PASTE_TIMEOUT: &str = "paste_timeout";
+    /// (1.2) The program's unread-input buffer had no room: a `key` or `mouse` hears it in its
+    /// reply, an `INPUT` (which has none) in an `error` event.
+    pub const INPUT_FULL: &str = "input_full";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";
@@ -104,9 +107,7 @@ pub mod code {
     pub const RESTART: &str = "restart";
     /// (1.1) The holder answered: no brain is running. The message says why.
     pub const BRAIN_FAILED: &str = "brain_failed";
-    // `error` events.
-    /// An `INPUT` the program's unread-input buffer had no room for.
-    pub const INPUT_FULL: &str = "input_full";
+    // `error` events only.
     /// The terminal failed inside termd; `exit` and `closed` follow.
     pub const PANIC: &str = "panic";
 }
