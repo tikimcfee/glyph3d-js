@@ -1571,8 +1571,10 @@ the terminal's **owner thread**, and it does everything that touches the termina
   can't re-enter the terminal).
 - Input from clients goes through the same command queue, so all PTY writes come from
   one thread and keep their order. Writes are non-blocking with a buffer. A program that
-  stops reading its input fills a capped buffer (1 MiB), and further input is refused
-  with an `error` event (zmx drops silently; we say so).
+  stops reading its input fills a capped buffer (16 MiB, `--input-buffer`), and further
+  input is refused whole, `input_full`: an `INPUT` hears it in an `error` event, a `key` or
+  a `mouse` in its reply, and a `paste` waits for room instead (zmx drops silently; we say
+  so).
 - Ordered operations (resize, repaint, view) run between reads, so each lands at an
   exact `seq`. That ordering makes the resize event exact and retires the adapter's
   drain-and-restamp dance.
@@ -2109,6 +2111,23 @@ path. `gomux.resize` keeps resizing the agent's own tmux window; the gx terminal
 is still the display's. Nothing about gomuxai changes until it grows a termd backend
 (S7). Then the screens become ordinary `subscribe {role: "watch"}` streams of the
 agent's own terminal, and could even take input.
+
+## Several viewers, one size
+
+A terminal's program has one size, however many clients look at it: one `TIOCSWINSZ`, and a
+full-screen program lays itself out for exactly that many columns and rows. **The size stays put
+until a viewer takes it on purpose** ("this is my screen now"): `take`, or a `subscribe` as `own`
+(PROTOCOL.md). Nothing takes it for a viewer: there is no rule by which the last client to type,
+or the smallest or largest window, sets the size (tmux's `window-size`, phux's smallest-wins),
+because every resize reflows the program for everyone, and two people typing from two screens
+would trade it back and forth. **Every other viewer scales**: it draws the owner's grid at
+whatever cell size fits its own window, with bars where the shapes differ. A client that draws
+from its own emulator can do that with what it is sent today (the `size` events, each `REPAINT`'s
+size); a client that can't draw (`g3d attach` in a real terminal: raw bytes can be neither scaled
+nor clipped) says so and offers `--take`, as below. Decided by the operator, 2026-11-27. Not
+built, and additive when they are: a viewport hint (a subscriber saying what its own window is,
+shown in the status document), size policies beside the explicit take, and a rectangle of cells
+for a viewer that can't draw (`cells`, S3).
 
 ## `g3d`: attach from any terminal
 
