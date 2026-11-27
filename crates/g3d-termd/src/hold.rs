@@ -175,11 +175,8 @@ fn holder_gone() -> ! {
 }
 
 /// This process's open-file limit, for a message about running into it.
-fn nofile() -> String {
-    match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
-        Some(n) => n.to_string(),
-        None => "unlimited".into(),
-    }
+fn nofile() -> u64 {
+    g3d_hold::open_file_limit()
 }
 
 /// Blocks until the next message.

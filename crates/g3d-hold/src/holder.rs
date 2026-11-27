@@ -1365,10 +1365,7 @@ impl Holder {
             p.last_alive = Instant::now();
         }
         let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let limit = match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
-            Some(n) => n.to_string(),
-            None => "unlimited".into(),
-        };
+        let limit = crate::open_file_limit();
         match (link::name(m), self.terms.get_mut(&handle)) {
             ("snapshot", Some(t)) => {
                 // Said once per terminal until one of its screens is saved again.

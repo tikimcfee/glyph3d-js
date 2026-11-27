@@ -15,10 +15,10 @@ pub const TERMINAL: u64 = 1 + WAKE;
 /// which its owner thread holds until it has restored from one.
 pub const TERMINAL_AT_START: u64 = TERMINAL + 2;
 
-/// This process's open-file limit (the soft one, which a brain raises to the hard one at its
-/// start).
+/// The most descriptors this process can have open (the soft limit, which a brain raises to the
+/// hard one at its start, and no more than the system's own per-process ceiling).
 pub fn limit() -> u64 {
-    rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap_or(u64::MAX)
+    g3d_hold::open_file_limit()
 }
 
 /// How many descriptors this process has open, by listing them; `None` where they can't be

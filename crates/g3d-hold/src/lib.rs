@@ -59,12 +59,17 @@ impl Nofile {
     pub fn said(&self) -> String {
         let n = |v: libc::rlim_t| if v == libc::RLIM_INFINITY { "unlimited".to_owned() } else { v.to_string() };
         let (was, now, hard) = (n(self.was), n(self.now), n(self.hard));
-        match &self.error {
+        let said = match &self.error {
             _ if self.now > self.was => format!("open files: soft limit {was} raised to {now} (hard limit {hard})"),
             Some(e) => format!(
                 "open files: soft limit {was} could not be raised (hard limit {hard}): {e}; terminals stop where it runs out"
             ),
             None => format!("open files: soft limit {was} is all the system allows (hard limit {hard})"),
+        };
+        // Where the kernel stops a process short of its limit (macOS), that is the number.
+        match open_file_limit() {
+            most if most < self.now => format!("{said}; the system stops a process at {most}"),
+            _ => said,
         }
     }
 }
@@ -112,21 +117,9 @@ fn nofile_targets(hard: libc::rlim_t) -> Vec<libc::rlim_t> {
         // RLIM_INFINITY is refused ("use min(OPEN_MAX, rlim_max)"). So the real ceiling, then
         // OPEN_MAX (10240, <sys/syslimits.h>) for a kernel that refuses that too.
         const OPEN_MAX: libc::rlim_t = 10240;
-        let mut per_proc: libc::c_int = 0;
-        let mut len = std::mem::size_of::<libc::c_int>();
-        // SAFETY: sysctlbyname into an int we own, with its size.
-        let ok = unsafe {
-            libc::sysctlbyname(
-                c"kern.maxfilesperproc".as_ptr(),
-                (&raw mut per_proc).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0;
         let mut v = Vec::new();
-        if ok && per_proc > 0 {
-            v.push(hard.min(per_proc as libc::rlim_t));
+        if let Some(per_proc) = max_files_per_proc() {
+            v.push(hard.min(per_proc));
         }
         v.push(hard.min(OPEN_MAX));
         v
@@ -135,6 +128,40 @@ fn nofile_targets(hard: libc::rlim_t) -> Vec<libc::rlim_t> {
     {
         vec![hard]
     }
+}
+
+/// macOS's ceiling on one process's open files (`kern.maxfilesperproc`), which its kernel
+/// enforces whatever `RLIMIT_NOFILE` says.
+#[cfg(target_os = "macos")]
+fn max_files_per_proc() -> Option<libc::rlim_t> {
+    let mut per_proc: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: sysctlbyname into an int we own, with its size.
+    let ok = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut per_proc).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    (ok && per_proc > 0).then_some(per_proc as libc::rlim_t)
+}
+
+/// The most descriptors this process can have open: its soft `RLIMIT_NOFILE`, and on macOS no
+/// more than the kernel's own per-process ceiling. A shell there can hand down a soft limit of
+/// a million under a hard one of "unlimited", and a process still stops at
+/// `kern.maxfilesperproc` (61,440 on the M2): arithmetic against the limit uses this.
+pub fn open_file_limit() -> u64 {
+    // SAFETY: getrlimit into a struct on this stack.
+    let soft = unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 { rl.rlim_cur } else { libc::RLIM_INFINITY }
+    };
+    #[cfg(target_os = "macos")]
+    let soft = max_files_per_proc().map_or(soft, |per_proc| soft.min(per_proc));
+    soft as u64
 }
 
 /// Sets this process's soft open-file limit, leaving the hard one. For a child between `fork`

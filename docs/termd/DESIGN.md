@@ -1158,7 +1158,12 @@ the native wall at about 120 terminals from a default macOS shell).
   `kern.maxfilesperproc` files, 61,440 on the M2) and which setrlimit(2) says a soft limit may not
   be, so to the lesser of the hard limit and `kern.maxfilesperproc`, else `OPEN_MAX` (10,240). A
   raise the system refuses is logged with its reason, never passed over: the daemon then serves
-  what the limit allows.
+  what the limit allows. A soft limit that arrives already above that ceiling (a shell can hand
+  down a million) is left as it is and means nothing: the log says where the system really stops
+  a process (`…; the system stops a process at 61440`), and everything the daemon reckons
+  against its limit (a refusal's message, how many terminals a namespace may hold) uses that
+  number (`g3d_hold::open_file_limit`). Found in the upgrade rehearsal: a brain started from
+  such a shell said `limit 1048576`.
 - **The brain raises its own** because the holder starts every process, the brain too, with the
   soft limit the daemon was started with (it has no way to tell a child that wants the raised
   one). Before this the brain ran at the starter's limit however high the holder's was, and it is
