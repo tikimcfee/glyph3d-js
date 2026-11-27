@@ -1463,14 +1463,22 @@ impl Owner {
     /// Puts the emulator and the PTY at `cols` x `rows`, as one step at one point in the byte
     /// stream, and tells nobody yet (`announce_size` does). `Ok(None)`: it is that size already.
     /// `Err`: the emulator could not take the size, and nothing changed: the caller answers its
-    /// request with the error, never `ok`.
-    fn set_size(&mut self, cols: u16, rows: u16) -> Result<Option<Resized>, String> {
+    /// request with the error, never `ok`. `owner` is the subscription that owns the terminal
+    /// once the request is done (`None`: one about to be made), which may not be the owner yet.
+    fn set_size(&mut self, cols: u16, rows: u16, owner: Option<usize>) -> Result<Option<Resized>, String> {
         let (old_cols, old_rows) = self.cols_rows();
         if (old_cols, old_rows) == (cols, rows) {
             return Ok(None);
         }
-        // Bytes the program wrote before the resize were written at the old size.
-        if self.reading() {
+        // Bytes the program wrote before the resize were written at the old size: read them
+        // first. A blocking owner that is behind stops the reads (`reading`), but only the one
+        // that stays the owner: one this request demotes stops holding the terminal back in the
+        // same step, and the bytes waiting behind it in the PTY are still the old size's.
+        let held_back = owner.is_some_and(|i| {
+            let s = &self.subs[i];
+            s.flow == Flow::Block && s.shared.paused.load(SeqCst)
+        });
+        if !self.eof && !self.cut && self.master.is_some() && !held_back {
             let mut buf = vec![0u8; READ_CHUNK];
             while self.read_once(&mut buf) == Some(true) {}
         }
@@ -1570,7 +1578,7 @@ impl Owner {
                 };
                 // The resize comes first because it can fail, and then nothing may have changed:
                 // no owner demoted, no subscription made.
-                let resized = match size.map(|(c, r)| self.set_size(c, r)).transpose() {
+                let resized = match size.map(|(c, r)| self.set_size(c, r, None)).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
                         reply_err(out, req, code::TOO_LARGE, e);
@@ -1646,7 +1654,7 @@ impl Owner {
                     }
                 };
                 // A take that can't have its size is no take: the owner stays the owner.
-                let resized = match size.map(|(c, r)| self.set_size(c, r)).transpose() {
+                let resized = match size.map(|(c, r)| self.set_size(c, r, Some(i))).transpose() {
                     Ok(r) => r.flatten(),
                     Err(e) => {
                         reply_err(out, req, code::TOO_LARGE, e);
@@ -1679,7 +1687,7 @@ impl Owner {
                     reply_err(out, req, code::BUSY, "termd is upgrading; resize after it");
                     return false;
                 }
-                match self.set_size(cols, rows) {
+                match self.set_size(cols, rows, Some(i)) {
                     Ok(resized) => {
                         if let Some(r) = resized {
                             self.announce_size(r);

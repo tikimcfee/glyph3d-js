@@ -1563,3 +1563,55 @@ fn input_refused_as_input_full_is_not_counted_in_in_bps() {
     );
     assert_eq!(t.input_queued, BUFFER);
 }
+
+/// A `take` that sets a size reads what the program wrote before it first, also when the owner it
+/// takes from was holding the terminal back: bytes waiting in the PTY were written at the old
+/// size, and the `size` event's `seq` is where the new size begins (PROTOCOL.md, `resize`).
+#[test]
+fn a_take_with_a_size_from_a_wedged_owner_reads_the_old_sizes_bytes_first() {
+    // A low high mark, so a slow program is held back soon.
+    let d = Daemon::start_with(&["--idle-exit", "0", "--block-high", "8192", "--block-low", "1024"]);
+    let mut a = stalled_client(&d);
+    // Each line says the size the shell believes, which it reads again only at SIGWINCH; about a
+    // hundred bytes a line, a few hundred lines a second.
+    let script = r#"pad=$(printf '%090d' 0); size=$(stty size); trap 'size=$(stty size)' WINCH
+        while :; do echo "SIZE[$size]$pad"; sleep 0.003; done"#;
+    create(&mut a, "t", &["sh", "-c", script], 80, 24);
+    let _: SubscribeReply = a.request(sub_req("t", Mode::Raw, Role::Own, None, None)).unwrap();
+    // The owner reads nothing: termd stops reading the PTY, which fills, and the program blocks.
+    let mut l = d.client();
+    let mut seq_now = || l.request::<ListReply>(Op::List).unwrap().terminals[0].seq;
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let s0 = seq_now();
+        std::thread::sleep(Duration::from_millis(500));
+        if seq_now() == s0 && s0 > 8192 {
+            break;
+        }
+        assert!(Instant::now() < until, "the wedged owner never held the program back");
+    }
+
+    let mut b = d.client();
+    let sb: SubscribeReply = b.request(sub_req("t", Mode::Raw, Role::Attach, None, None)).unwrap();
+    let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+    let mut seen = Seen::default();
+    for f in b.take_backlog() {
+        seen.take(&f);
+    }
+    read_until(&mut b, &mut seen, 20, |s| contains(&s.output, b"SIZE[30 100]"));
+    assert!(seen.gaps.is_empty(), "{:?}", seen.gaps);
+    let size_seq = seen
+        .events
+        .iter()
+        .find_map(|e| if let Event::Size { cols: 100, rows: 30, seq } = e { Some(*seq) } else { None })
+        .expect("a size event");
+    // The taker's OUTPUT began at its subscribe's seq: what it got from the size's seq on.
+    let after = &seen.output[(size_seq - sb.seq) as usize..];
+    let new_at = after.windows(12).position(|w| w == b"SIZE[30 100]").expect("the new size's lines");
+    let old = after[..new_at].windows(11).filter(|w| *w == b"SIZE[24 80]").count();
+    assert!(
+        old <= 2,
+        "{old} lines written at 24x80 came after the size event (seq {size_seq}); the line in flight is all there may be"
+    );
+    assert!(size_seq > sb.seq, "the PTY held old-size lines to read before the resize");
+}
