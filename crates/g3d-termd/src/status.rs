@@ -382,8 +382,9 @@ impl Hub {
         (per(last.1.saturating_sub(first.1)), per(last.2.saturating_sub(first.2)))
     }
 
-    /// The document now.
-    pub fn build(&self, reg: &Registry, connections: u64, env: StatusEnv, exiting: bool) -> Status {
+    /// The document now; `leaving` (why, one of `g3d_wire::exit_reason`'s values) only in the last
+    /// one before the namespace goes.
+    pub fn build(&self, reg: &Registry, connections: u64, env: StatusEnv, leaving: Option<&str>) -> Status {
         let live = reg.all();
         let leftovers = self.leftovers.lock().unwrap().clone();
         let mut trees: Vec<Tree> =
@@ -462,7 +463,8 @@ impl Hub {
                 ns: i.ns.clone(),
                 socket: i.socket.clone(),
                 log: i.log.clone(),
-                exiting,
+                exiting: leaving.is_some(),
+                exit_reason: leaving.map(str::to_owned),
                 instance: i.instance.clone(),
                 started_at: i.holder_started_at,
                 connections,
@@ -519,7 +521,7 @@ impl Hub {
         if f.is_empty() {
             return self.settings.interval;
         }
-        let doc = self.build(reg, connections, env(), false);
+        let doc = self.build(reg, connections, env(), None);
         let key = change_key(&doc);
         let now = Instant::now();
         let mut bytes: Option<Arc<[u8]>> = None;
@@ -547,14 +549,14 @@ impl Hub {
         f.values().map(|x| x.interval).min().unwrap_or(self.settings.interval)
     }
 
-    /// The last document every follower gets before the namespace leaves: `exiting: true`, every
-    /// terminal gone. Their connections close after it.
-    pub fn farewell(&self, reg: &Registry, connections: u64, env: StatusEnv) {
+    /// The last document every follower gets before the namespace leaves: `exiting: true`, why
+    /// (`exit_reason`), every terminal gone. Their connections close after it.
+    pub fn farewell(&self, reg: &Registry, connections: u64, env: StatusEnv, reason: &str) {
         let f = self.followers.lock().unwrap();
         if f.is_empty() {
             return;
         }
-        let body = encode_event(&self.build(reg, connections, env, true));
+        let body = encode_event(&self.build(reg, connections, env, Some(reason)));
         for x in f.values() {
             let mut head = Vec::with_capacity(frame::HEADER_LEN);
             frame::put_header(&mut head, ty::EVENT, 0, body.len());

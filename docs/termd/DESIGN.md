@@ -402,7 +402,7 @@ new file.
 What the branch has of [Status](#status), and where it departs from it. Protocol 1.1 is whole: the
 daemon announces `proto` `[1, 6]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
 `key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size, 1.6
-`ERROR` `exiting` when a namespace leaves) and the
+`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves) and the
 feature `status`.
 
 **The daemon** (`crates/g3d-termd/src/status.rs`, the types in `g3d-wire`'s `Status`):
@@ -451,7 +451,11 @@ feature `status`.
   sends each follower a last document with `exiting: true` and no terminals and every other
   connection `ERROR` `exiting` (protocol 1.6: a bare close read like a crash, and a client rode
   out its whole reconnect window on it), closes them, and goes once each has that last frame in
-  its socket, a second at most (it waited for the followers to close their own ends).
+  its socket, a second at most (it waited for the followers to close their own ends). Both say
+  which way it left, in one of three words (`g3d_wire::exit_reason`: `stop`, `sigterm`, `idle`):
+  the document as `daemon.exit_reason`, the `ERROR` in its message. A viewer shows "stopped" or
+  "idle, gone" from the word instead of guessing from what it saw last; `g3d status` prints it
+  (`exiting (idle)`).
 - Settings (flags, passed to every brain): `--status-interval-ms` 1000, `--status-min-interval-ms`
   250, `--status-max-interval-ms` 60000, `--status-keepalive-ms` 30000,
   `--status-rate-window-ms` 5000, `--status-errors` 32.
@@ -779,7 +783,8 @@ There is no tmux fallback.
   a new daemon on the name right away (it used to meet, for about a second, a socket that accepted,
   hung and reset, and a start that failed with "another g3d-termd serves"). A connection that only follows status (or pings) does not count: the relay keeps a
   status connection to every namespace it serves ([Status](#status)), and an empty daemon must
-  still be able to leave. Followers get a last `status` event with `daemon.exiting: true`, then
+  still be able to leave. Followers get a last `status` event with `daemon.exiting: true` and
+  `daemon.exit_reason` (`stop`, `sigterm` or `idle`), then
   the close; any other connection open when a namespace leaves (`stop`, `SIGTERM`) gets `ERROR`
   `exiting`, so it knows not to reconnect. The next relay operation starts a fresh namespace. An empty daemon exiting is also the
   natural point where a new binary takes over.

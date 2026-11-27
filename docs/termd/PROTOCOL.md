@@ -19,8 +19,9 @@ the features of the same names, the `unsafe_paste` code). What is marked **(1.3)
 pointer events (`mouse` and the feature of the same name). What is marked **(1.5)** is new in 1.5:
 a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_stream`), process
 trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
-marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`). The
-daemon on branch `termd` speaks all of 1.6 and announces `proto` `[1, 6]`.
+marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
+why (`daemon.exit_reason`). The daemon on branch `termd` speaks all of 1.6 and announces `proto`
+`[1, 6]`.
 
 ## At a glance
 
@@ -824,8 +825,9 @@ ones: the next one replaces it. `status_follow` again changes the interval; `sta
 stops them; closing the connection does too. A connection that only follows status (and pings)
 doesn't keep an empty daemon alive ([Transport](#transport)): when the namespace leaves (idle
 exit, `stop`, the holder's `SIGTERM`), each follower gets a last document with `daemon.exiting:
-true` and no terminals, then the connection closes. That document is a follower's notice: it gets
-no `ERROR` `exiting` ([A namespace that leaves](#a-namespace-that-leaves-16)).
+true`, (1.6) `daemon.exit_reason` saying which of the three it was, and no terminals, then the
+connection closes. That document is a follower's notice: it gets no `ERROR` `exiting` ([A
+namespace that leaves](#a-namespace-that-leaves-16)).
 
 The document (the `EVENT` carries it with `"ev": "status"` added; numbers are integers, times are
 Unix epoch milliseconds, sizes are bytes):
@@ -874,6 +876,7 @@ Unix epoch milliseconds, sizes are bytes):
 | `version`, `engine`, `proto`, `ns`, `instance` | as in `WELCOME` |
 | `socket`, `log` | where the daemon listens and logs (absolute paths) |
 | `exiting` | `true` only in the last document a follower gets before the namespace leaves (idle exit, `stop`, the holder's `SIGTERM`); the connection then closes. The socket is already gone by then: a `connect` finds nothing (`ENOENT`), and a new daemon can take the name at once. An empty namespace leaving, not a failure |
+| `exit_reason` | (1.6) only with `exiting: true`, why the namespace leaves: `"stop"` (a client's `stop`), `"sigterm"` (`SIGTERM` to the holder) or `"idle"` (the idle exit). Absent from every other document, and from a daemon before this field: a client that finds `exiting` without it knows the namespace left on purpose and not which way ([A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `started_at` | when the holder started: the namespace's age. Uptime is `at − started_at` |
 | `connections` | client connections open now, status followers included |
 | `holder` | `pid`, `version`, `hold` (the internal holder/brain protocol version), `rss` (absent when it can't be measured), (1.5) `upgrades` (times the holder has replaced itself in place with [`upgrade`](#upgrade-11)'s `holder`: the same `pid`, a new `version`) |
@@ -1148,9 +1151,21 @@ A namespace ends on purpose in three ways: `stop`, `SIGTERM` to its holder, and 
 `closed` as for any terminal. Then every connection is told and closed:
 
 - a connection that follows the status document gets its last document, `daemon.exiting: true`
-  ([`status_follow`](#status_follow-status_unfollow-11));
+  with `daemon.exit_reason` ([`status_follow`](#status_follow-status_unfollow-11));
 - every other connection gets `ERROR` `{"code": "exiting", "message": "…"}`, after everything
-  already on its way to it. The message names the cause (`stop`, `SIGTERM`, or the idle rule).
+  already on its way to it. The message names the same reason in parentheses: `the namespace is
+  leaving (stop): …`.
+
+The reason is one of three words, the same in both places:
+
+| `exit_reason` | the namespace left because |
+|---|---|
+| `"stop"` | a client asked ([`stop`](#stop)) |
+| `"sigterm"` | its holder was sent `SIGTERM` |
+| `"idle"` | the idle rule: no terminals, no leftovers and no connections but status followers for the idle time ([Transport](#transport)) |
+
+A client matches the word and treats one it doesn't know as "left on purpose": a later minor may
+add a reason.
 
 `exiting` means the opposite of `restart`: there is nothing to reconnect to. The socket is
 removed as the `ERROR` goes out (a `connect` a moment later finds `ENOENT`), every terminal has
@@ -1172,7 +1187,7 @@ the connection:
 | `auth` | the peer is another user |
 | `restart` | (1.1) the daemon's engine is being replaced on purpose; reconnect now ([Restarts](#restarts-11)) |
 | `brain_failed` | (1.1) the holder answered because no brain is running; `message` says why and where the log is |
-| `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit; `message` names which, as `daemon.exit_reason` does): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
 
 Request-level failures are `REPLY` errors and the connection stays.
 
@@ -1360,9 +1375,11 @@ writes, and send keystrokes as `INPUT`.
 ## Versions
 
 - **1.6**: a namespace that leaves on purpose tells every connection: `ERROR` `exiting` to each
-  that doesn't follow the status document (a follower already had `daemon.exiting`). Additive: a
-  1.5 client reads an `ERROR` whose code it doesn't know and a closed connection, where it read a
-  closed connection before.
+  that doesn't follow the status document (a follower already had `daemon.exiting`), and both say
+  why: `daemon.exit_reason` (`"stop"`, `"sigterm"`, `"idle"`) in the follower's last document, the
+  same word in the `ERROR`'s message. Additive: a 1.5 client reads an `ERROR` whose code it doesn't
+  know and a closed connection, where it read a closed connection before, and ignores the new
+  field.
 - **1.5**: a paste of any size: `paste`'s `more`, the feature `paste_stream`; a `paste` waits for
   room in the program's input buffer instead of failing `input_full`, and its reply waits with it.
   Process trees: `kill` ends a terminal's whole tree by the close rule (`SIGHUP`, then `SIGTERM`,

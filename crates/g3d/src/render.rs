@@ -2,7 +2,7 @@
 //! (the daemon, its holder and brain), one row per terminal, the recent errors. Every number comes
 //! from the document; nothing here asks the daemon anything.
 
-use g3d_wire::{Role, Status, StatusSubscriber, StatusTerminal};
+use g3d_wire::{Role, Status, StatusDaemon, StatusSubscriber, StatusTerminal};
 
 /// How to colour: `attention` (what needs a look: blocked, lagging, queued input, an error) and
 /// `dim` (anything secondary). Plain when both are empty.
@@ -136,6 +136,12 @@ pub fn notes(t: &StatusTerminal) -> (Vec<String>, Vec<String>) {
 }
 
 /// The whole rendering.
+/// Why a namespace that says `exiting` leaves, in parentheses: its `exit_reason` (`stop`,
+/// `sigterm`, `idle`). Nothing from a daemon that names none (before protocol 1.6's field).
+pub fn left_why(d: &StatusDaemon) -> String {
+    d.exit_reason.as_deref().map_or_else(String::new, |r| format!(" ({r})"))
+}
+
 pub fn status(doc: &Status, st: Style) -> String {
     let now = doc.at;
     let d = &doc.daemon;
@@ -150,7 +156,7 @@ pub fn status(doc: &Status, st: Style) -> String {
         name_version(&d.version),
         name_version(&d.engine),
         span(now.saturating_sub(d.started_at)),
-        if d.exiting { format!(" · {}exiting (empty){}", st.dim, st.reset) } else { String::new() }
+        if d.exiting { format!(" · {}exiting{}{}", st.dim, left_why(d), st.reset) } else { String::new() }
     ));
     let rss = |r: Option<u64>| r.map_or_else(String::new, |r| format!(" · {}", bytes(r)));
     let b = &d.brain;

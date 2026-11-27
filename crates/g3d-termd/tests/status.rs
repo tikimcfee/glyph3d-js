@@ -110,6 +110,8 @@ fn the_status_document_has_its_documented_shape() {
 
     let dm = &doc.daemon;
     assert_eq!((dm.proto, dm.exiting, dm.connections), (PROTO, false, 1));
+    // `exit_reason` comes only with `exiting: true`: an ordinary document has no such key.
+    assert!(v["status"]["daemon"].get("exit_reason").is_none(), "{}", v["status"]["daemon"]);
     assert_eq!(dm.holder.pid, d.pid());
     assert_eq!(dm.brain.pid, c.welcome.pid.unwrap());
     assert_eq!(dm.brain.generation, 1);
@@ -247,6 +249,8 @@ fn status_followers_dont_keep_an_empty_daemon_and_hear_it_leave() {
         }
     };
     assert!(last.terminals.is_empty());
+    assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::IDLE), "the idle rule, and it says so");
+    assert!(first.daemon.exit_reason.is_none(), "a reason in a document before the last");
     // The name goes with the last document: a connect finds nothing (never a socket that accepts,
     // hangs and resets), and a new daemon can take the name at once.
     let left = Instant::now();
@@ -305,6 +309,7 @@ fn stop_sends_followers_a_last_document_with_no_terminals() {
         }
     };
     assert!(last.terminals.is_empty(), "every terminal ended before the last document");
+    assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::STOP));
 }
 
 /// `saved_seq` says where a crash now would bring a terminal back to: once its output is saved

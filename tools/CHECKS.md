@@ -956,7 +956,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   terminals than that limit (the holder and the brain each logging the raise, a program keeping
   the starter's limit), a `create` that fails after its program started leaving no program, a
   namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
-  follower in its last document, input
+  follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
+  the `ERROR`'s message), input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,
@@ -1007,7 +1008,7 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   `g3d-wire`; `status_follow`'s throttling — at once, then on change no sooner than the interval,
   quiet between keepalives, every interval while output flows, a rate crossing zero, one burst of
   output one change (not a window of them); a status-only follower doesn't hold an idle daemon and
-  gets its `exiting` document, by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
+  gets its `exiting` document (`exit_reason` `idle`; an ordinary document has no such key), by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
   crash and an upgrade counted in the next brain's document);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and

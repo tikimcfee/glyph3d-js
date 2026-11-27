@@ -68,21 +68,23 @@ impl Server {
     }
 
     fn status_doc(&self) -> Status {
-        self.hub.build(&self.reg, self.conns.load(SeqCst) as u64, self.env.status(), false)
+        self.hub.build(&self.reg, self.conns.load(SeqCst) as u64, self.env.status(), None)
     }
 }
 
 /// The `ERROR` a connection gets when the namespace leaves on purpose (protocol 1.6): it is told
-/// so, where a bare close would read like a crash until its reconnects found nothing.
-fn exiting(why: &str) -> Vec<u8> {
-    let message = format!("the namespace is leaving ({why}): its terminals are ended and nothing will listen here");
+/// so, where a bare close would read like a crash until its reconnects found nothing. `reason` is
+/// one of `exit_reason`'s values, the one the followers' last document carries.
+fn exiting(reason: &str) -> Vec<u8> {
+    let message = format!("the namespace is leaving ({reason}): its terminals are ended and nothing will listen here");
     frame::encode_json(ty::ERROR, 0, &WireError::new(code::EXITING, message))
 }
 
 /// Leaves: the holder gives the namespace's name up at once (the socket goes, the lock is
-/// released), every connection hears it (status followers in their last document, `exiting`;
-/// every other in an `ERROR` `exiting`), and the holder ends the rest once this brain has gone.
-async fn end_namespace(srv: &Server, why: &str) -> ! {
+/// released), every connection hears it and why (`reason`, one of `exit_reason`'s values: status
+/// followers in their last document, `exiting` and `exit_reason`; every other in an `ERROR`
+/// `exiting`), and the holder ends the rest once this brain has gone. `why` is the logs' wording.
+async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
     crate::log(&format!("exiting: {why}"));
     // Nothing new is served by a namespace that is leaving: a connection made now waits in the
     // backlog and sees the end, never a terminal created in a namespace about to go.
@@ -94,11 +96,11 @@ async fn end_namespace(srv: &Server, why: &str) -> ! {
     for (id, o) in &outs {
         if !srv.hub.follows(*id) {
             // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
-            o.frame(exiting(why));
+            o.frame(exiting(reason));
             o.close_after_drain();
         }
     }
-    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status());
+    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status(), reason);
     // Gone once each has its last frame in its socket (it reads it after this process has left);
     // a peer that isn't reading doesn't keep the namespace past a second.
     let until = Instant::now() + Duration::from_secs(1);
@@ -481,7 +483,7 @@ async fn run(
                             srv.reg.len()
                         ));
                         owner::kill_all(&srv.reg).await;
-                        end_namespace(&srv, "SIGTERM").await;
+                        end_namespace(&srv, exit_reason::SIGTERM, "SIGTERM").await;
                     }
                     "candidate" | "commit" | "upgrade_abort" => {
                         if let Some(tx) = srv.upgrade_tx.lock().unwrap().as_ref() {
@@ -515,8 +517,10 @@ async fn run(
                     if since.elapsed() >= idle_exit {
                         end_namespace(
                             &srv,
+                            exit_reason::IDLE,
                             &format!(
-                                "no terminals, no leftovers and no connections but status followers for {idle_exit:?}"
+                                "idle (no terminals, no leftovers and no connections but status followers for \
+                                 {idle_exit:?})"
                             ),
                         )
                         .await;
@@ -988,12 +992,12 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             owner::kill_all(&srv.reg).await;
             // The asker hears it as every other connection will: after its reply.
             reply_ok(&c.out, req, &Empty {});
-            c.out.frame(exiting("stop"));
+            c.out.frame(exiting(exit_reason::STOP));
             c.out.close_after_drain();
             let srv = srv.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                end_namespace(&srv, "stop").await;
+                end_namespace(&srv, exit_reason::STOP, "stop").await;
             });
             return Flow::Close;
         }

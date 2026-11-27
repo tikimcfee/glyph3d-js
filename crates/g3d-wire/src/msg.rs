@@ -115,6 +115,17 @@ pub mod code {
     pub const PANIC: &str = "panic";
 }
 
+/// (1.6) Why a namespace leaves (PROTOCOL.md, "A namespace that leaves"): the status document's
+/// `daemon.exit_reason`, and the word in parentheses in an `ERROR` `exiting`'s message.
+pub mod exit_reason {
+    /// A client asked (`stop`).
+    pub const STOP: &str = "stop";
+    /// `SIGTERM` to the holder.
+    pub const SIGTERM: &str = "sigterm";
+    /// The idle rule: no terminals, no leftovers and no connections but status followers.
+    pub const IDLE: &str = "idle";
+}
+
 /// A `REQUEST`: the client's `req` plus one op.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -492,8 +503,12 @@ pub struct StatusDaemon {
     pub ns: Option<String>,
     pub socket: String,
     pub log: String,
-    /// Only in the last document before an empty namespace leaves (idle exit, `stop`).
+    /// Only in the last document before the namespace leaves (idle exit, `stop`, the holder's
+    /// `SIGTERM`).
     pub exiting: bool,
+    /// (1.6) With `exiting`: why, one of [`exit_reason`]'s values. Absent in every other document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
     pub instance: String,
     /// When the holder started: the namespace's age.
     pub started_at: u64,

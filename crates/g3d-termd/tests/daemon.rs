@@ -1619,7 +1619,8 @@ fn a_take_with_a_size_from_a_wedged_owner_reads_the_old_sizes_bytes_first() {
 /// A namespace that leaves on purpose says so to every connection (protocol 1.6): `ERROR`
 /// `exiting`, after whatever was already on its way (a subscriber's `exit` and `closed`), where a
 /// bare close read like a crash. A status follower hears it in its last document instead. `stop`
-/// and the holder's `SIGTERM` both.
+/// and the holder's `SIGTERM` both, and each says which it was: `daemon.exit_reason` in the
+/// follower's document, the same word in the `ERROR`'s message.
 #[test]
 fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
     // How a connection ended: the frames it got on the way, then the error that closed it.
@@ -1632,7 +1633,7 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
             }
         }
     }
-    for how in ["stop", "SIGTERM"] {
+    for (how, reason) in [("stop", exit_reason::STOP), ("SIGTERM", exit_reason::SIGTERM)] {
         let mut d = Daemon::start();
         let mut idle = d.client();
         let mut sub = d.client();
@@ -1640,6 +1641,17 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         subscribe(&mut sub, "t", Role::Attach, None);
         let mut follower = d.client();
         let _: StatusFollowReply = follower.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+        // Its first document, before anything leaves: no reason in it.
+        let first = loop {
+            let f = follower.next_frame().unwrap();
+            if f.ty == ty::EVENT
+                && f.stream == 0
+                && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+            {
+                break doc;
+            }
+        };
+        assert!(!first.daemon.exiting && first.daemon.exit_reason.is_none(), "{how}: {:?}", first.daemon.exit_reason);
         let mut asker = d.client();
         if how == "stop" {
             let _: Empty = asker.request(Op::Stop).unwrap();
@@ -1651,7 +1663,7 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         for (who, c) in [("an idle connection", &mut idle), ("the asker", &mut asker), ("a subscriber", &mut sub)] {
             let (seen, err) = end_of(c);
             assert_eq!(err.code(), Some(code::EXITING), "{how}: {who} was closed with {err:?} after {:?}", seen.trace);
-            assert!(err.to_string().contains(how), "{how}: the message says why: {err}");
+            assert!(err.to_string().contains(&format!("({reason})")), "{how}: the message says why: {err}");
             if who == "a subscriber" {
                 let n = seen.trace.len();
                 assert_eq!(
@@ -1665,7 +1677,9 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         // The follower: its last document, then the close; no ERROR for it.
         let (seen, err) = end_of(&mut follower);
         let last = seen.events.iter().rev().find_map(|e| if let Event::Status(doc) = e { Some(doc) } else { None });
-        assert!(last.expect("a status document").daemon.exiting, "{how}: the follower's last document says exiting");
+        let last = last.expect("a status document");
+        assert!(last.daemon.exiting, "{how}: the follower's last document says exiting");
+        assert_eq!(last.daemon.exit_reason.as_deref(), Some(reason), "{how}: and why");
         assert!(err.code().is_none(), "{how}: the follower was closed with {err:?}");
         d.stop();
     }
