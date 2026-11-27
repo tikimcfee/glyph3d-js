@@ -335,10 +335,10 @@ mod tests {
                         continue;
                     }
                     let mut sa: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(sig, std::ptr::null(), &mut sa) == 0 {
-                        if sa.sa_sigaction != libc::SIG_DFL || sa.sa_flags != 0 {
-                            libc::_exit(sig);
-                        }
+                    if libc::sigaction(sig, std::ptr::null(), &mut sa) == 0
+                        && (sa.sa_sigaction != libc::SIG_DFL || sa.sa_flags != 0)
+                    {
+                        libc::_exit(sig);
                     }
                 }
                 let mut cur: libc::sigset_t = std::mem::zeroed();

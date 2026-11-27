@@ -273,7 +273,11 @@ fn a_terminal_from_an_odd_starter_gets_the_policy_environment() {
     // the program's own report, plus a non-Rust pipeline proving SIGPIPE is SIG_DFL.
     assert_eq!(probe_report(&mut c, "e1"), "PROBE blocked=[] ignored=[] nofile=1000 END");
     create_with(&mut c, "pipe", |cr| {
-        cr.argv = Some(["/bin/sh", "-c", "yes | head -c 64 >/dev/null; printf 'SIGPIPE_OK<%d>\\n' $?; exec sleep 60"].map(String::from).to_vec());
+        cr.argv = Some(
+            ["/bin/sh", "-c", "yes | head -c 64 >/dev/null; printf 'SIGPIPE_OK<%d>\\n' $?; exec sleep 60"]
+                .map(String::from)
+                .to_vec(),
+        );
     })
     .unwrap();
     let psub = subscribe(&mut c, "pipe", Role::Watch, None);

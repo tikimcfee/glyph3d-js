@@ -1091,11 +1091,7 @@ fn repaint_preserves_soft_wraps_and_reflows_identically() {
     let mut a = viewer(60, 12, &truth.bytes);
     let mut b = viewer(60, 12, &seen.bytes);
     assert_eq!(plain(&a), plain(&b), "60x12 visual rows differ");
-    assert_eq!(
-        plain_unwrapped(&a),
-        plain_unwrapped(&b),
-        "REPAINT turned soft-wrapped rows into hard line breaks"
-    );
+    assert_eq!(plain_unwrapped(&a), plain_unwrapped(&b), "REPAINT turned soft-wrapped rows into hard line breaks");
 
     // Reflow both viewers to 110x12 without server assistance: both must unwrap onto single rows.
     a.resize(110, 12, 0, 0).unwrap();
