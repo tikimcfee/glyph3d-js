@@ -24,6 +24,7 @@ use std::ffi::{CString, OsString};
 use std::io::{Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Everything the holder is told at start. Each value is a `g3d-termd` flag (DESIGN.md,
@@ -279,8 +280,9 @@ struct Term {
     slot: u32,
     id: String,
     pid: i32,
-    /// The holder's copy; closed by `kill` (so the brain's close hangs the PTY up).
-    master: Option<OwnedFd>,
+    /// The holder's copy; closed by `kill` (so the brain's close hangs the PTY up). Shared with a
+    /// message that carries it to a brain ([`Kept`]).
+    master: Option<Kept>,
     meta: Value,
     exit: Option<Value>,
     /// Its processes: a cgroup leaf or its session (tree.rs).
@@ -288,7 +290,7 @@ struct Term {
     /// `kill` asked: the close rule runs on its tree (`Holder::closing`).
     killed: bool,
     /// Newest first, at most two.
-    snaps: VecDeque<OwnedFd>,
+    snaps: VecDeque<Kept>,
     /// Its latest saved screen never arrived (no descriptor left for it): said once in the log.
     snap_lost: bool,
     /// The brain released it; it goes once its program has been reaped.
@@ -297,6 +299,13 @@ struct Term {
     known: bool,
 }
 
+/// A descriptor the holder keeps and also sends to its brains: the listener, the `seq_marks` page,
+/// each terminal's PTY master and saved screens. A message queued for a brain shares it (the
+/// holder is one thread) where it used to carry a `dup`. Handing every terminal to a starting
+/// brain then costs the holder no descriptor: with the dups it needed as many again as it held,
+/// and a holder past half its open-file limit died of the first that failed, with every shell.
+type Kept = Rc<OwnedFd>;
+
 /// A brain process (the running brain, or an upgrade's candidate) and its link.
 struct Peer {
     pid: i32,
@@ -304,7 +313,7 @@ struct Peer {
     leaf: Option<String>,
     sock: OwnedFd,
     rd: Reader,
-    out: VecDeque<(Vec<u8>, Vec<OwnedFd>, usize)>,
+    out: VecDeque<(Vec<u8>, Vec<Kept>, usize)>,
     eof: bool,
     hello: bool,
     engine: String,
@@ -314,7 +323,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn queue(&mut self, msg: Value, fds: Vec<OwnedFd>) {
+    fn queue(&mut self, msg: Value, fds: Vec<Kept>) {
         let bytes = link::encode(&msg, fds.len());
         self.out.push_back((bytes, fds, 0));
         self.flush();
@@ -323,7 +332,8 @@ impl Peer {
     fn flush(&mut self) {
         while let Some((bytes, fds, off)) = self.out.front_mut() {
             let sent = if *off == 0 {
-                link::send_some(self.sock.as_fd(), bytes, &link::borrow(fds))
+                let fds: Vec<BorrowedFd<'_>> = fds.iter().map(|f| f.as_fd()).collect();
+                link::send_some(self.sock.as_fd(), bytes, &fds)
             } else {
                 link::send_some(self.sock.as_fd(), &bytes[*off..], &[])
             };
@@ -461,10 +471,10 @@ struct Holder {
     /// welcome says why, so the asker hears it.
     upgrade_failed: Option<String>,
     exe: PathBuf,
-    listener: OwnedFd,
+    listener: Kept,
     /// The namespace's lock, held until the namespace leaves ([`Holder::leave_path`]).
     lock: Option<std::fs::File>,
-    marks: OwnedFd,
+    marks: Kept,
     sig: OwnedFd,
     nofile: libc::rlim_t,
     instance: String,
@@ -585,9 +595,9 @@ pub fn run(cfg: Config) -> ! {
         upgrades: 0,
         upgrade_failed: None,
         exe,
-        listener,
+        listener: Rc::new(listener),
         lock: Some(lock),
-        marks,
+        marks: Rc::new(marks),
         sig,
         nofile,
         instance: random_hex(),
@@ -683,12 +693,12 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
                 slot: t.slot,
                 id: t.id.clone(),
                 pid: t.pid,
-                master: t.master.map(own),
+                master: t.master.map(|m| Rc::new(own(m))),
                 meta: t.meta.clone(),
                 exit: t.exit.clone(),
                 tree: tree(&t.tree),
                 killed: t.killed,
-                snaps: t.snaps.iter().map(|&s| own(s)).collect(),
+                snaps: t.snaps.iter().map(|&s| Rc::new(own(s))).collect(),
                 snap_lost: false,
                 released: t.released,
                 known: false,
@@ -761,9 +771,9 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
         upgrades: rec.upgrades,
         upgrade_failed: None,
         exe,
-        listener,
+        listener: Rc::new(listener),
         lock,
-        marks,
+        marks: Rc::new(marks),
         sig,
         nofile: rec.nofile,
         instance: rec.instance.clone(),
@@ -1351,8 +1361,7 @@ impl Holder {
         }
     }
 
-    fn welcome(&self, candidate: bool) -> (Value, Vec<OwnedFd>) {
-        let dup = |fd: &OwnedFd| rustix::io::fcntl_dupfd_cloexec(fd, 3).expect("dup");
+    fn welcome(&self, candidate: bool) -> (Value, Vec<Kept>) {
         // A candidate becomes the brain only by an upgrade's handoff, which it is counted as.
         let (restarts, mut last_start) = if candidate {
             (Restarts { upgrade: self.restarts.upgrade + 1, ..self.restarts }, json!({"reason": "upgrade"}))
@@ -1377,7 +1386,7 @@ impl Holder {
                 "handle": l.handle, "id": l.id, "pid": l.pid, "tree": l.tree.json(), "since": l.since,
             })).collect::<Vec<_>>(),
         });
-        (msg, vec![dup(&self.listener), dup(&self.marks)])
+        (msg, vec![self.listener.clone(), self.marks.clone()])
     }
 
     /// Every terminal the holder keeps, as `term` messages, then `terms_done`.
@@ -1388,10 +1397,8 @@ impl Holder {
                 t.known = false; // killed under the last brain; it goes when reaped
                 continue;
             };
-            let mut fds = vec![rustix::io::fcntl_dupfd_cloexec(master, 3).expect("dup")];
-            for s in &t.snaps {
-                fds.push(rustix::io::fcntl_dupfd_cloexec(s, 3).expect("dup"));
-            }
+            let mut fds = vec![master.clone()];
+            fds.extend(t.snaps.iter().cloned());
             let mut m =
                 json!({"m": "term", "handle": t.handle, "slot": t.slot, "id": t.id, "pid": t.pid, "meta": t.meta});
             if let Some(e) = &t.exit {
@@ -1489,7 +1496,7 @@ impl Holder {
             "snapshot" => {
                 let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let (Some(t), Some(fd)) = (self.terms.get_mut(&handle), fds.into_iter().next()) {
-                    t.snaps.push_front(fd);
+                    t.snaps.push_front(Rc::new(fd));
                     t.snaps.truncate(2);
                     if std::mem::take(&mut t.snap_lost) {
                         log(&format!("terminal {}: its screen is saved again", t.id));
@@ -1556,7 +1563,7 @@ impl Holder {
         }
     }
 
-    fn spawn_inner(&mut self, m: &Value) -> Result<(u32, u32, i32, OwnedFd), String> {
+    fn spawn_inner(&mut self, m: &Value) -> Result<(u32, u32, i32, Kept), String> {
         let s = |k: &str| m.get(k).and_then(Value::as_str);
         let id = s("id").ok_or("spawn without an id")?.to_owned();
         if self.terms.values().any(|t| t.id == id && !t.released) {
@@ -1600,7 +1607,7 @@ impl Holder {
         let tree = self.trees.tree_of(handle, pid);
         self.free_slots.pop();
         self.next_handle += 1;
-        let dup = rustix::io::fcntl_dupfd_cloexec(&master, 3).map_err(|e| e.to_string())?;
+        let master = Rc::new(master);
         self.terms.insert(
             handle,
             Term {
@@ -1608,7 +1615,7 @@ impl Holder {
                 slot,
                 id,
                 pid,
-                master: Some(master),
+                master: Some(master.clone()),
                 meta: m.get("meta").cloned().unwrap_or(Value::Null),
                 exit: None,
                 tree,
@@ -1619,7 +1626,7 @@ impl Holder {
                 known: true,
             },
         );
-        Ok((handle, slot, pid, dup))
+        Ok((handle, slot, pid, master))
     }
 
     fn remove(&mut self, handle: u32) {

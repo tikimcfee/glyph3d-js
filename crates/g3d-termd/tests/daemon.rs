@@ -1908,3 +1908,75 @@ fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
     assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
     assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
 }
+
+/// A holder hands every terminal to its next brain without spending a descriptor on it. It used
+/// to `dup` each one it sent (the listener, every PTY, every saved screen), so a brain's restart
+/// cost it as many again as it held, and a holder past half its open-file limit died of the first
+/// `dup` that failed: its panic aborts, and every shell went with it. Here the limit is lowered
+/// until thirty terminals with two saved screens each are past half of it; the brain is killed,
+/// and the next one has them all.
+#[test]
+fn a_holder_past_half_its_open_file_limit_hands_its_terminals_to_the_next_brain() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 176;
+    const TERMINALS: usize = 30;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    // Each prints, waits for a line, and prints again: two screens to save, a snapshot apart.
+    let mut handles = Vec::new();
+    let mut pids = Vec::new();
+    for i in 0..TERMINALS {
+        let id = format!("t{i}");
+        let script = "echo one; read line; echo two; exec sleep 100";
+        pids.push(create(&mut c, &id, &["sh", "-c", script], 40, 5).pid);
+        let s: SubscribeReply = c.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+        handles.push(s.handle);
+    }
+    // Every terminal's screen saved at its current seq, past `past`: the seqs they were saved at.
+    let all_saved = |c: &mut Client, past: &[u64]| -> Vec<u64> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut st = c.request::<StatusReply>(Op::Status).unwrap().status;
+            assert_eq!(st.terminals.len(), TERMINALS, "{}", d.log());
+            st.terminals.sort_by_key(|t| t.handle);
+            let saved: Vec<u64> = st.terminals.iter().map(|t| t.saved_seq.unwrap_or(0)).collect();
+            let done = st.terminals.iter().zip(past).all(|(t, p)| t.saved_seq == Some(t.seq) && t.seq > *p);
+            if done {
+                return saved;
+            }
+            assert!(Instant::now() < until, "not every terminal saved its screen: {saved:?}\n{}", d.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let first = all_saved(&mut c, &vec![0; TERMINALS]);
+    for h in &handles {
+        c.input(*h, b"\r").unwrap();
+    }
+    let second = all_saved(&mut c, &first);
+    assert!(first.iter().zip(&second).all(|(a, b)| b > a), "two saves each: {first:?} then {second:?}");
+
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    assert_eq!(c.welcome.generation, Some(2), "one restart, not a string of failed ones\n{}", d.log());
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.len(), TERMINALS, "every terminal came to the next brain\n{}", d.log());
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(alive(d.pid()), "the holder died\n{}", d.log());
+    assert!(pids.iter().all(|p| alive(*p)), "a shell died with the brain\n{}", d.log());
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st.daemon.brain.last_start.restored.exact as usize, TERMINALS, "each from its newest saved screen");
+    assert!(!d.log().contains("panicked"), "{}", d.log());
+}

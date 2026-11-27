@@ -453,7 +453,7 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
 /// terminal's id, how it came back and its unseen byte count.
 pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResult)> {
     let mut waits = Vec::new();
-    for h in held {
+    for mut h in held {
         let id = h.id.clone();
         let meta: Meta = match serde_json::from_value(h.meta.clone()) {
             Ok(m) => m,
@@ -464,10 +464,10 @@ pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResu
             }
         };
         let exit = h.exit;
-        let blobs = h.blobs.iter().map(|b| b.try_clone().expect("dup")).collect();
-        let init = Init::Restore { blobs, exit };
-        let held = Held { blobs: vec![], ..h };
-        match start_owner(reg, held, meta, init, true) {
+        // Moved, not duplicated: a brain restoring many terminals near its open-file limit has
+        // no descriptors to spend on second copies of their saved screens.
+        let init = Init::Restore { blobs: std::mem::take(&mut h.blobs), exit };
+        match start_owner(reg, h, meta, init, true) {
             Ok((_, rx)) => waits.push((id, rx)),
             Err(e) => waits.push((id, {
                 let (tx, rx) = oneshot::channel();

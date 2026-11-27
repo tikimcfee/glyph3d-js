@@ -1177,6 +1177,18 @@ fail there, which ended whichever process was reading:
   tell that a screen it sent found no room.
 - **A starting brain, handed the listener or a terminal.** It can't serve without them: it says
   which and exits, and the holder's count of failed starts and `brain_failed` take it from there.
+  A brain at its start holds more than one that has settled: each terminal's PTY, its two saved
+  screens until its owner thread has restored from them, and that thread's wake. So a namespace
+  can run more terminals than its next brain could take back (by this arithmetic, not a run: on
+  macOS a settled brain holds three descriptors a terminal and a starting one five).
+- **The holder, starting a brain.** It costs the holder two descriptors (the link's pair, closed
+  again but for one end) and nothing per terminal: a message queued for a brain shares the
+  descriptor the holder keeps (`holder.rs`, `Kept`), where it used to carry a `dup` of it. With
+  the dups, handing over took as many descriptors again as the holder held, all at once, and
+  the first `dup` to fail was an `expect`: the holder panicked, and its panic aborts. Thirty
+  terminals with two saved screens each under a hard limit of 176 did it at the first brain
+  restart (`holder panicked … dup: Too many open files`, every shell gone); the same thirty now
+  come back, each from its newest screen.
 - **A new connection.** `accept` fails (`accept: Too many open files` in the log, retried every
   100 ms). macOS drops such a connection, so its client reads end of file at once (measured: 51 µs
   after its `HELLO`); Linux's `accept` leaves it in the backlog until a descriptor frees (its
