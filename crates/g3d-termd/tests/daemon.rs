@@ -2057,3 +2057,60 @@ fn a_create_while_the_namespace_is_leaving_is_refused() {
     let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
     assert!(made.iter().all(|(p, _)| !alive(*p)), "a program outlived the namespace: {made:?}");
 }
+
+/// A resize reads what the program wrote before it, and no more than a bound. The bytes waiting
+/// in the PTY were written at the old size, so a resize reads them first (`resize`, PROTOCOL.md);
+/// it used to read until the PTY was empty, which a program that writes as fast as it is read
+/// never lets happen: on a `yes`, one resize read 4 MB ahead of itself and answered 72 ms late,
+/// another 0 bytes, by how the two were scheduled, and nothing ended it but the program falling
+/// behind. Here a wedged owner holds a `yes` still, so where the terminal stood is known; a
+/// second connection takes it with a new size, and the `size` event's `seq` says how far the
+/// take read first. Several rounds: the old loop overshot in some and not in others.
+#[test]
+fn a_resize_reads_a_bounded_amount_ahead_of_itself() {
+    // What the daemon reads ahead at most (owner.rs, PRE_RESIZE_MAX), and one read more.
+    const BOUND: u64 = 256 * 1024 + 64 * 1024;
+    let d = Daemon::start();
+    let mut l = d.client();
+    let mut ahead = Vec::new();
+    for round in 0..8 {
+        let id = format!("y{round}");
+        let mut a = stalled_client(&d);
+        create(&mut a, &id, &["yes"], 80, 24);
+        let _: SubscribeReply = a.request(sub_req(&id, Mode::Raw, Role::Own, None, None)).unwrap();
+        // The owner reads nothing: termd stops reading the PTY, and `yes` blocks.
+        let mut seq_now = || {
+            let l: ListReply = l.request(Op::List).unwrap();
+            l.terminals.iter().find(|t| t.id == id).expect("the terminal").seq
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s0 = seq_now();
+            std::thread::sleep(Duration::from_millis(250));
+            if seq_now() == s0 && s0 > 0 {
+                break;
+            }
+            assert!(Instant::now() < until, "the wedged owner never held the program back");
+        }
+        // Events only: the `size` event carries the seq the resize happened at.
+        let mut b = d.client();
+        let sb: SubscribeReply = b.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+        let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+        let mut seen = Seen::default();
+        for f in b.take_backlog() {
+            seen.take(&f);
+        }
+        let size_at = |s: &Seen| {
+            s.events
+                .iter()
+                .find_map(|e| if let Event::Size { cols: 100, rows: 30, seq } = e { Some(*seq) } else { None })
+        };
+        read_until(&mut b, &mut seen, 10, |s| size_at(s).is_some());
+        ahead.push(size_at(&seen).unwrap() - sb.seq);
+        let _: Empty = l.request(Op::Kill(Kill { id: id.clone(), signal: None })).unwrap();
+    }
+    println!("bytes each take read before it resized: {ahead:?}");
+    assert!(ahead.iter().all(|n| *n <= BOUND), "a take read more than {BOUND} B ahead of its resize: {ahead:?}");
+    // And it did read ahead: the PTY held what `yes` had written when it was stopped.
+    assert!(ahead.iter().any(|n| *n > 0), "no take read the bytes waiting in the PTY: {ahead:?}");
+}

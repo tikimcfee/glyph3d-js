@@ -488,8 +488,11 @@ sends every subscriber of the terminal an `EVENT` `size` carrying that point's `
 When a primary-screen resize grows `cols` or `rows` while the terminal holds scrollback,
 each `mode: "raw"` subscriber also receives a live `REPAINT` right after `size` at that
 same `seq`, so viewers without scrollback get the history rows pulled back onto the
-screen. Every byte from that `seq` on was produced at the new size. A resize to the current
-size does nothing and sends no event.
+screen. Every byte from that `seq` on was produced at the new size: the daemon first reads what
+the program had already written (bytes waiting in the PTY were written at the old size), up to
+256 KiB. A program that writes as fast as it is read has no last old-size byte to wait for: for
+such a one the `seq` is where the resize landed, and bytes it wrote before it noticed the new
+size follow. A resize to the current size does nothing and sends no event.
 
 Frames: the `size` event (and that `REPAINT`) reach every subscriber, the owner too, before the
 owner's `REPLY`. When the reply comes, the resize is already in the owner's own stream, at its

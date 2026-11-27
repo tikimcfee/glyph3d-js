@@ -2429,7 +2429,14 @@ available, `flock` on the shared heavy lock, one at a time).
   - a subscribe cut mid-escape-sequence (the continuation case);
   - a repaint replayed into a fresh libghostty terminal equals termd's active area,
     cursor and modes, primary and alternate;
-  - resize ordering (no byte after the `size` event's `seq` was produced at the old size);
+  - resize ordering (no byte after the `size` event's `seq` was produced at the old size). As
+    built: a resize reads the PTY first, until it is empty or 256 KiB have come
+    (`PRE_RESIZE_MAX`). It was "until it is empty" alone, and a program that writes as fast as it
+    is read never empties it: takes from a wedged owner of a `yes` read 1 KiB to 22.8 MB ahead of
+    their resize (24 takes, three runs of the gate), by how the reader and the writer happened
+    to be scheduled, all of it queued for the subscribers whatever their limits (a blocking
+    owner's is 1 MiB) and the terminal answering nothing else meanwhile; where the reader is
+    the slower of the two it would not have ended. With the bound: 1 KiB to 263,070 B;
   - each query answered exactly once;
   - `view` across new output;
   - lossy lag → one `lagged` + repaint + state; stalled subscribers under an event flood

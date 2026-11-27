@@ -38,6 +38,8 @@ use tokio::sync::oneshot;
 pub type ConnId = u64;
 
 const READ_CHUNK: usize = 64 * 1024;
+/// The most a resize reads ahead of itself (`set_size`): what a PTY can hold several times over.
+const PRE_RESIZE_MAX: u64 = 256 * 1024;
 
 /// The ioctl that says how many bytes a read of a PTY master would take now. Linux answers
 /// `FIONREAD` on the master. macOS answers it with 0 whatever is queued (measured), which made
@@ -1491,8 +1493,14 @@ impl Owner {
             s.flow == Flow::Block && s.shared.paused.load(SeqCst)
         });
         if !self.eof && !self.cut && self.master.is_some() && !held_back {
+            // Until the PTY is empty, or a bound: a program that writes as fast as it is read
+            // never leaves it empty, and has no last old-size byte to wait for. Without the
+            // bound this loop ran for as long as such a program kept up (a `yes`: 22 MB into one
+            // take), every byte of it queued for subscribers whatever their limits, and no other
+            // request of the terminal's served meanwhile.
             let mut buf = vec![0u8; READ_CHUNK];
-            while self.read_once(&mut buf) == Some(true) {}
+            let until = self.seq + PRE_RESIZE_MAX;
+            while self.seq < until && self.read_once(&mut buf) == Some(true) {}
         }
         let sb_before = self.term.scrollback_rows().unwrap_or(0);
         let alt = self.modes.alt;
