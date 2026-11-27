@@ -944,7 +944,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   answered once, `view` anchoring, history rows, a lossy subscriber resynced (one `lagged`, its
   repaint, the state), two stalled clients beside a BEL+title flood (daemon RSS bounded, the
   terminal keeps its pace), `take` freeing a wedged blocking owner (and the frame order of `take`
-  and subscribe-as-own), a late subscriber told `modes` and the title, a blocking owner and
+  and subscribe-as-own; a `take` with a size from one reading the old size's bytes before the
+  `size` event), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an
   unwritable log), stop, a daemonized
