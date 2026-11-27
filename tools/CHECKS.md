@@ -957,7 +957,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   the starter's limit), a `create` that fails after its program started leaving no program, a
   namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
   follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
-  the `ERROR`'s message), input
+  the `ERROR`'s message), `stop` telling them as its reply goes out (the best of three runs under
+  100 ms: a sleep's 200 ms fails all three) and an asker that follows hearing it in its last
+  document, input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,

@@ -456,6 +456,16 @@ feature `status`.
   the document as `daemon.exit_reason`, the `ERROR` in its message. A viewer shows "stopped" or
   "idle, gone" from the word instead of guessing from what it saw last; `g3d status` prints it
   (`exiting (idle)`).
+- `stop` leaves as soon as it has replied. It used to sleep 200 ms between the reply and telling
+  anyone else (measured: an idle connection's `ERROR` and a follower's last document 202 to 204 ms
+  after the asker's reply, three runs). Ending the terminals was never the reason: that is done,
+  and waited for, before the reply. The sleep came with the first daemon, whose `stop` called
+  `exit` right after queueing its reply and needed the reply in the socket first; leaving has
+  since waited for every connection's writer itself. `stop` now leaves from its own request
+  handler, so the asker's connection is still among those waited for: the others hear 0.01 to
+  0.3 ms after the reply (the same three runs). An asker that follows the status document hears
+  the end the way a follower does, in its last document after its reply (it got the `ERROR` and
+  no document).
 - Settings (flags, passed to every brain): `--status-interval-ms` 1000, `--status-min-interval-ms`
   250, `--status-max-interval-ms` 60000, `--status-keepalive-ms` 30000,
   `--status-rate-window-ms` 5000, `--status-errors` 32.

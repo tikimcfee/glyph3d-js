@@ -788,8 +788,10 @@ client that wants liveness pings.
 `{"req": 12, "op": "stop"}` kills every terminal (as `kill` does) and exits the daemon
 after replying. Every shell in the namespace dies. It exists for tests and for ending a
 namespace on purpose; to replace the daemon, use [`upgrade`](#upgrade-11). (1.6) Every
-connection hears that the namespace left, the one that asked after its reply
-([A namespace that leaves](#a-namespace-that-leaves-16)).
+connection hears that the namespace left, the one that asked after its reply and the others as
+that reply goes out, not after it ([A namespace that leaves](#a-namespace-that-leaves-16)). The
+reply itself waits for the terminals to end: a program that ignores `SIGHUP` holds it for the
+close rule's steps ([`kill`](#kill)).
 
 ### `status` (1.1)
 

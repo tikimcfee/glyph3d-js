@@ -1684,3 +1684,88 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         d.stop();
     }
 }
+
+/// `stop` tells every connection as soon as it has answered the one that asked: an idle
+/// connection's `ERROR` `exiting` and a follower's last document arrive with the reply, not a
+/// fifth of a second after it (the first daemon slept 200 ms between the reply and its exit, to
+/// let the reply reach its socket; leaving waits for each connection's last frame itself).
+#[test]
+fn stop_tells_every_connection_as_soon_as_it_has_replied() {
+    // How long after the asker's reply the other two heard, in one run.
+    fn gaps() -> (Duration, Duration) {
+        let mut d = Daemon::start();
+        let mut idle = d.client();
+        let mut sub = d.client();
+        create(&mut sub, "t", &["sleep", "100"], 40, 5);
+        let mut follower = d.client();
+        let _: StatusFollowReply = follower.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+        let status = |c: &mut Client| loop {
+            let f = c.next_frame().unwrap();
+            if f.ty == ty::EVENT
+                && f.stream == 0
+                && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+            {
+                break doc;
+            }
+        };
+        assert!(!status(&mut follower).daemon.exiting);
+        let mut asker = d.client();
+        let _: Empty = asker.request(Op::Stop).unwrap();
+        let replied = Instant::now();
+        let err = idle.next_frame().unwrap_err();
+        let idle_heard = replied.elapsed();
+        assert_eq!(err.code(), Some(code::EXITING), "{err:?}");
+        let last = loop {
+            let doc = status(&mut follower);
+            if doc.daemon.exiting {
+                break doc;
+            }
+        };
+        let follower_heard = replied.elapsed();
+        assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::STOP));
+        // The asker's own: its reply came first, then the same ERROR.
+        assert_eq!(asker.next_frame().unwrap_err().code(), Some(code::EXITING));
+        d.stop();
+        (idle_heard, follower_heard)
+    }
+    // The best of three: a busy machine can hold one run's frames up, never by a sleep's 200 ms
+    // three times running.
+    let runs: Vec<(Duration, Duration)> = (0..3).map(|_| gaps()).collect();
+    println!("after stop's reply, (an idle connection, a follower) heard: {runs:?}");
+    let prompt = Duration::from_millis(100);
+    assert!(
+        runs.iter().any(|(idle, follower)| *idle < prompt && *follower < prompt),
+        "after stop's reply, an idle connection and a follower heard (three runs): {runs:?}"
+    );
+}
+
+/// The connection that asks `stop` while it follows the status document hears the end as a
+/// follower does: its reply, then its last document, and no `ERROR` (PROTOCOL.md, "A namespace
+/// that leaves"). It got the `ERROR` and no document.
+#[test]
+fn a_follower_that_asks_stop_gets_its_reply_then_its_last_document() {
+    let mut d = Daemon::start();
+    let mut c = d.client();
+    create(&mut c, "t", &["sleep", "100"], 40, 5);
+    let _: StatusFollowReply = c.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+    let _: Empty = c.request(Op::Stop).unwrap();
+    let mut last = None;
+    let err = loop {
+        match c.next_frame() {
+            Ok(f) => {
+                if f.ty == ty::EVENT
+                    && f.stream == 0
+                    && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+                {
+                    last = Some(doc);
+                }
+            }
+            Err(e) => break e,
+        }
+    };
+    let last = last.expect("a status document after the reply");
+    assert!(last.daemon.exiting && last.terminals.is_empty(), "its last document says so");
+    assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::STOP));
+    assert!(err.code().is_none(), "a follower gets no ERROR: {err:?}");
+    d.stop();
+}

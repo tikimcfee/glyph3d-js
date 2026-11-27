@@ -990,16 +990,13 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             let _ = srv.accepting.send(false);
             owner::kill_all(&srv.reg).await;
-            // The asker hears it as every other connection will: after its reply.
+            // The asker hears it as every other connection does, after its reply, and they hear
+            // it now. Leaving from here, with this connection still among the server's, is what
+            // keeps the process until the reply is in its socket (`end_namespace` waits for each
+            // connection's writer): a fixed sleep once stood in for that, and held everyone's
+            // word back by its 200 ms.
             reply_ok(&c.out, req, &Empty {});
-            c.out.frame(exiting(exit_reason::STOP));
-            c.out.close_after_drain();
-            let srv = srv.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                end_namespace(&srv, exit_reason::STOP, "stop").await;
-            });
-            return Flow::Close;
+            end_namespace(srv, exit_reason::STOP, "stop").await
         }
         Op::Upgrade(u) => {
             if let Some(b) = &u.binary {
