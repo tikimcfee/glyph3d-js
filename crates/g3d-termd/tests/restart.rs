@@ -204,16 +204,25 @@ fn brain_crash_under_a_flood_keeps_every_shell_and_restores_screens() {
     let (bseq, hw, unseen) = (nums[nums.len() - 3], nums[nums.len() - 2], nums[nums.len() - 1]);
     assert_eq!(hw - bseq, unseen);
     // Where the flood starts in seq: the subscriber's stream before the crash knows.
-    let first = seen.output.windows(9).position(|w| w == b"1\r\n2\r\n3\r\n").expect("the flood's start") as u64;
-    let flood_start = s.seq + first;
-    // The line holding a seq position, and how far into it.
+    let first = seen.output.windows(9).position(|w| w == b"1\r\n2\r\n3\r\n").expect("the flood's start");
+    let flood_start = s.seq + first as u64;
+    // The line holding a seq position, and how far into it: read off that stream, line by line.
+    // The lines are not all "digits, CR, LF": macOS's tty writes a line's CR twice when its output
+    // queue fills between the CR and the LF (`564\r\r\n`; a plain reader that falls behind sees
+    // it too), and under a held-back flood that is a dozen bytes by the snapshot, two lines'
+    // worth of seq. Past the stream's end (what the brain read and never sent) the lines are
+    // taken as plain: at most a line or two, in the direction that asks less of `tail` below.
+    let flood = &seen.output[first..];
     let line_at = |seq: u64| -> (u64, u64) {
-        let mut off = flood_start;
-        let mut n = 1;
+        let want = (seq - flood_start) as usize;
+        let (mut off, mut n) = (0usize, 1u64);
         loop {
-            let len = n.to_string().len() as u64 + 2;
-            if seq < off + len {
-                return (n, seq - off);
+            let len = match flood.get(off..).and_then(|rest| rest.iter().position(|&b| b == b'\n')) {
+                Some(p) => p + 1,
+                None => n.to_string().len() + 2,
+            };
+            if want < off + len {
+                return (n, (want - off) as u64);
             }
             off += len;
             n += 1;
