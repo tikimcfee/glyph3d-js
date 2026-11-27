@@ -265,6 +265,123 @@ mod tests {
         assert_eq!(got, [("one".into(), 0, false), ("two".into(), 2, false), ("three".into(), 1, false)]);
     }
 
+    /// The reader survives any bytes. What a brain writes on the link is the holder's to read, and
+    /// a brain can be wrong (a bug, a write torn by its death): garbage costs that brain its link
+    /// (`next_msg` or `fill` answers an error, and the holder drops it), never a panic, which in
+    /// the holder ends every shell. Streams of whole messages, messages whose header lies about
+    /// their length, type or fds, payloads that are not a message, and noise, cut anywhere; the
+    /// seed is fixed, so a failure repeats.
+    #[test]
+    fn the_reader_survives_any_bytes() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+            fn bytes(&mut self, n: usize) -> Vec<u8> {
+                (0..n).map(|_| self.next() as u8).collect()
+            }
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let spare = null().unwrap();
+        let (mut whole, mut refused) = (0u32, 0u32);
+        for round in 0..3000 {
+            let (a, b) = pair().unwrap();
+            // What the stream should yield if nothing in it lies: (name, fds).
+            let mut honest = Vec::new();
+            let mut lied = false;
+            let mut sent = 0usize;
+            for part in 0..1 + rng.below(6) {
+                let nfds = rng.below(4) as usize;
+                let name = format!("m{round}-{part}");
+                let mut bytes = encode(&json!({"m": name, "pad": "x".repeat(rng.below(200) as usize)}), nfds);
+                match rng.below(10) {
+                    // Whole and true (most of them, so the streams get somewhere).
+                    0..=4 => {}
+                    // The header names fds that were not sent, or not the ones that were.
+                    5 => {
+                        bytes[5] = rng.next() as u8;
+                        lied = true;
+                    }
+                    // A length that is not the frame's: short, long, under the header's own, huge.
+                    6 => {
+                        let len = [0u32, 7, 9, bytes.len() as u32 * 2, u32::MAX][rng.below(5) as usize];
+                        bytes[..4].copy_from_slice(&len.to_le_bytes());
+                        lied = true;
+                    }
+                    // Another frame type, or a payload that is not a message.
+                    7 => {
+                        let payload: &[u8] = [&b"[1,2]"[..], b"{\"n\":1}", b"\"m\"", b"{", b""][rng.below(5) as usize];
+                        bytes = frame::encode(if rng.below(2) == 0 { MSG } else { rng.next() as u8 }, 0, payload);
+                        bytes[5] = nfds as u8;
+                        lied = true;
+                    }
+                    // Noise.
+                    _ => {
+                        let n = 1 + rng.below(64) as usize;
+                        bytes = rng.bytes(n);
+                        lied = true;
+                    }
+                }
+                // Cut anywhere, the last part sometimes: a writer that died mid-frame.
+                if rng.below(8) == 0 {
+                    bytes.truncate(rng.below(bytes.len() as u64) as usize);
+                    lied = true;
+                }
+                if !lied {
+                    honest.push((name, nfds));
+                }
+                if bytes.is_empty() {
+                    break;
+                }
+                let fds = vec![spare.as_fd(); nfds];
+                let mut off = send_some(a.as_fd(), &bytes, &fds).unwrap();
+                while off < bytes.len() {
+                    off += send_some(a.as_fd(), &bytes[off..], &[]).unwrap();
+                }
+                sent += bytes.len();
+                if lied {
+                    break; // what follows a lie is the lie's to garble: the reader is dropped there
+                }
+            }
+            assert!(sent < 16 * 1024, "the stream fits a socket buffer unread");
+            drop(a);
+            let mut rd = Reader::default();
+            let mut got = Vec::new();
+            'stream: loop {
+                loop {
+                    match rd.next_msg() {
+                        Ok(Some(m)) => {
+                            assert!(!m.lost_fds, "round {round}: fds lost with room for them");
+                            got.push((name(&m.body).to_owned(), m.fds.len()));
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            refused += 1;
+                            break 'stream;
+                        }
+                    }
+                }
+                match rd.fill(b.as_fd()) {
+                    Ok(Fill::Data) | Ok(Fill::Empty) => {}
+                    Ok(Fill::Eof) | Err(_) => break,
+                }
+            }
+            // Every true message before the first lie arrived, in order, with its own fds.
+            assert!(got.len() >= honest.len(), "round {round}: {got:?} of {honest:?}");
+            assert_eq!(&got[..honest.len()], &honest[..], "round {round}");
+            whole += honest.len() as u32;
+        }
+        // The streams did both: carried messages, and made the reader refuse.
+        assert!(whole > 1000 && refused > 500, "{whole} whole messages, {refused} streams refused");
+    }
+
     /// The name of the variable that turns `full_table_child` from a no-op into the child's work.
     const CHILD: &str = "G3D_HOLD_TEST_FULL_TABLE_CHILD";
 

@@ -958,7 +958,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   at a lowered hard open-file limit refusing a `create` at each distance from it (no descriptor for
   the PTY the holder hands back, then none for the owner's wake) with the same brain serving and no
   program left (the hold link's own reader in a full table: `g3d-hold`'s `link::tests`, in a child
-  process), a
+  process; the same module fuzzes the reader with seeded streams of lying headers and noise: an
+  error or a message, never a panic), a
   namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
   follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
   the `ERROR`'s message), `stop` telling them as its reply goes out (the best of three runs under

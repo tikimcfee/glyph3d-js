@@ -181,7 +181,11 @@ whose adapter this relay started is still alive: during a restart termd lists ev
 no owner for a moment, and a second adapter would fight the first. "Unknown is not empty" needed
 no change: a listing that can't get a `WELCOME` (a brain restarting, `brain_failed`) is an error.
 
-**Not built yet:** a fuzzed hold-link decoder. (The brain's `oom_score_adj` +300 is set; process
+**Nothing here is left unbuilt.** The hold link's decoder is fuzzed (`g3d-hold`,
+`link::tests::the_reader_survives_any_bytes`: seeded streams of true messages, headers that lie
+about their length, type or fds, payloads that are no message, and noise, cut anywhere; the reader
+answers a message or an error, never a panic, which in the holder would end every shell: a frame
+naming fds that had not arrived was the case the gate's hand-made break hit). (The brain's `oom_score_adj` +300 is set; process
 trees and the holder's re-exec are built: [as built](#process-trees-and-the-holders-re-exec-as-built-2026-11-14).) (The status stream, the relay's
 status connection and its re-adopting of terminals whose adapters gave up are built: [Status as
 built](#status-as-built-2026-11-12).)
