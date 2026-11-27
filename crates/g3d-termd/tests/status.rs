@@ -204,14 +204,46 @@ fn status_follow_pushes_on_change_no_sooner_than_its_interval_and_keeps_alive() 
     for _ in 0..200 {
         let (t, doc) = next_status(&mut f);
         if doc.terminals.iter().any(|t| t.id == "flood" && t.out_bps == 0) {
-            zero = Some(t);
+            zero = Some((t, doc));
             break;
         }
     }
-    let zero = zero.expect("a document where the rate crossed zero");
+    let (zero_at, zero) = zero.expect("a document where the rate crossed zero");
     let after = statuses_for(&mut f, 1.2);
-    assert!(after.is_empty(), "{} documents after the rate reached zero, before the keepalive", after.len());
-    let _ = zero;
+    // A stray one says what it was sent for: the fields that differ from the one before it.
+    let stray: Vec<String> = after
+        .iter()
+        .map(|(t, doc)| format!("{:?} after zero, differing in {:?}", *t - zero_at, differing(&zero, doc)))
+        .collect();
+    assert!(after.is_empty(), "documents after the rate reached zero, before the keepalive: {stray:?}");
+}
+
+/// The paths at which two status documents differ (leaves only), for a failure's message.
+fn differing(a: &Status, b: &Status) -> Vec<String> {
+    fn walk(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                    walk(
+                        &format!("{path}.{k}"),
+                        x.get(k).unwrap_or(&Value::Null),
+                        y.get(k).unwrap_or(&Value::Null),
+                        out,
+                    );
+                }
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                    walk(&format!("{path}[{i}]"), p, q, out);
+                }
+            }
+            _ if a != b => out.push(format!("{path}: {a} -> {b}")),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk("", &json!(a), &json!(b), &mut out);
+    out
 }
 
 /// One burst of output counts as a change for the interval it lands in, not for the whole rate
