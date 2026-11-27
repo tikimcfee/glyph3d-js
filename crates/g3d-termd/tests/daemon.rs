@@ -1769,3 +1769,142 @@ fn a_follower_that_asks_stop_gets_its_reply_then_its_last_document() {
     assert!(err.code().is_none(), "a follower gets no ERROR: {err:?}");
     d.stop();
 }
+
+/// A brain with no descriptor to spare refuses a `create` and carries on. Both processes of a
+/// namespace raise their soft open-file limit to the hard one, so the hard limit is where a
+/// brain runs out; here it is lowered and the brain's table filled with idle connections (one
+/// descriptor each). With none free, the PTY the holder hands back for a new terminal has no
+/// slot to land in: the kernel closes it as the brain reads the holder's answer (`recvmsg` fails
+/// `EMSGSIZE` on macOS, reports the fds truncated on Linux). The brain used to exit on that,
+/// taking every connection with it, and the next brain found a terminal nobody had been told of.
+/// At each distance from the limit a `create` now either works or fails `spawn_failed`, its
+/// program ended, the same brain serving the same connection.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let kept = create(&mut c, "kept", &["sleep", "100"], 80, 24);
+    // The holder's children: its brain, and every terminal's program.
+    let children = |holder: u32| -> Vec<String> {
+        let out = std::process::Command::new("pgrep").args(["-P", &holder.to_string()]).output().expect("run pgrep");
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    };
+    let sleep_100 = |id: &str| {
+        Op::Create(Create {
+            id: id.into(),
+            argv: Some(vec!["sleep".into(), "100".into()]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+    };
+    // After a create, however it went: no program left over, one terminal, the same brain
+    // answering on the same connection.
+    let unharmed = |c: &mut Client, when: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while children(d.pid()).len() != 2 {
+            assert!(Instant::now() < until, "{when}: programs left: {:?}\n{}", children(d.pid()), d.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(children(d.pid()).contains(&kept.pid.to_string()), "{when}: the terminal that was there ended");
+        let l: ListReply = c.request(Op::List).unwrap();
+        assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"], "{when}");
+        let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+        assert_eq!((st.daemon.brain.pid, st.daemon.brain.generation), (brain, 1), "{when}: the brain restarted");
+    };
+
+    // Exactly the lost PTY, on every system: a test hook's id is asked of the holder while every
+    // descriptor the brain may have is taken.
+    let err =
+        c.request::<CreateReply>(sleep_100("g3d-termd-test-full-table")).expect_err("a PTY arrived in a full table");
+    assert_eq!(err.code(), Some(code::SPAWN_FAILED), "{err}\n{}", d.log());
+    assert!(
+        err.to_string().contains(&format!("no descriptor left for the terminal's PTY (open files: limit {HARD})")),
+        "the refusal says what ran out: {err}"
+    );
+    unharmed(&mut c, "the hook's full table");
+
+    // And with no hook: the brain's table filled by what fills it in use, idle connections, until
+    // one is not welcomed (macOS drops a connection its accept had no descriptor for; Linux
+    // leaves it waiting, so that one times out).
+    let connect = |ms: u64| -> Option<Client> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket).ok()?;
+        s.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+        Client::handshake(s, "filler").ok()
+    };
+    let connections =
+        |c: &mut Client| c.request::<StatusReply>(Op::Status).expect("the brain answers").status.daemon.connections;
+    let settle = |c: &mut Client, want: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while connections(c) != want as u64 {
+            assert!(Instant::now() < until, "the brain holds {} connections, not {want}", connections(c));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut fill = Vec::new();
+    while let Some(f) = connect(700) {
+        fill.push(f);
+        assert!(fill.len() < HARD as usize, "{} connections under a hard limit of {HARD}", fill.len());
+    }
+    println!("the brain was full after {} idle connections", fill.len());
+    assert!(fill.len() > 8, "the brain was full after {} connections", fill.len());
+    // One that was not welcomed may still wait in the backlog, closed. Make room for it, then
+    // take the room back: the brain is full again and nothing waits to be accepted.
+    drop(fill.pop());
+    let until = Instant::now() + Duration::from_secs(10);
+    fill.push(loop {
+        if let Some(f) = connect(700) {
+            break f;
+        }
+        assert!(Instant::now() < until, "no connection once one was closed\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    });
+    settle(&mut c, 1 + fill.len());
+
+    let mut refused = Vec::new();
+    for free in 0..=4usize {
+        if free > 0 {
+            drop(fill.pop());
+        }
+        settle(&mut c, 1 + fill.len());
+        let id = format!("x{free}");
+        match c.request::<CreateReply>(sleep_100(&id)) {
+            Ok(_) => {
+                // Descriptors enough for a whole terminal: end it, so the next round starts as this did.
+                let _: Empty = c.request(Op::Kill(Kill { id: id.clone(), signal: None })).unwrap();
+                println!("{free} descriptor(s) free: created");
+            }
+            Err(e) => {
+                assert_eq!(e.code(), Some(code::SPAWN_FAILED), "{free} free: {e}\n{}", d.log());
+                println!("{free} descriptor(s) free: {e}");
+                refused.push(e.to_string());
+            }
+        }
+        unharmed(&mut c, &format!("{free} descriptor(s) free"));
+    }
+    assert!(!refused.is_empty(), "no create was refused: the brain was never at its limit");
+
+    // And the brain that follows this one finds only that terminal to restore.
+    drop(fill);
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
+    assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
+}

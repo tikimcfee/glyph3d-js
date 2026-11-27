@@ -32,7 +32,8 @@ What exists on branch `termd`, and where it departs from the plan below:
   the brain's heartbeat (the watchdog test); a resize to one magic size fails as a size the emulator
   could not make room for (the refused-resize test: libghostty refuses no size in range but by
   running out of memory); a `create` of one magic id gets no owner thread, as when the brain has no
-  descriptor or thread left for one (the orphaned-create test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
+  descriptor or thread left for one (the orphaned-create test), and one of another is asked of the
+  holder while every descriptor the brain may have is taken (the lost-PTY test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
   a brain reports (the cross-engine handoff test); `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
@@ -118,8 +119,9 @@ It ignores `SIGINT`, `SIGQUIT`, `SIGTSTP` and `SIGPIPE`. Its panic hook logs, th
 fd (`g3d-termd --brain --hold-fd N`, plus every flag the holder was started with). Each message is
 one frame in the public header with `flags` = the number of fds it carries and one JSON object
 (`{"m": …}`); fds ride `SCM_RIGHTS` on the `sendmsg` that carries the frame's first byte, and the
-reader queues them in order. The holder's side is non-blocking with an outgoing queue (a wedged
-brain cannot block it); the brain's is blocking. Messages, holder → brain: `welcome` (instance,
+reader queues them in order. A reader whose descriptor table is full gets the frame without its
+fds, marked so, and the link carries on ([Open files](#open-files)). The holder's side is
+non-blocking with an outgoing queue (a wedged brain cannot block it); the brain's is blocking. Messages, holder → brain: `welcome` (instance,
 generation, holder pid and version, `candidate`; fds: the listener, `seq_marks`), `term` (handle,
 slot, id, pid, the brain's opaque `meta`, the exit status if reaped; fds: the master, then the
 stored blobs newest first), `terms_done`, `go`, `spawned`, `exited`, `candidate`, `commit`,
@@ -1109,7 +1111,8 @@ spawn, the holder (single-threaded, so `fork` is safe):
   naming the errno;
 - replies to the brain with the pid and a dup of the master fd; it keeps its own copy;
 - holds the program from then on, so a `create` that fails in the brain after this point (no
-  descriptor for the owner thread's wake, no thread, an emulator that can't be set up) ends it:
+  descriptor for the PTY itself or for the owner thread's wake, no thread, an emulator that can't
+  be set up) ends it:
   the brain asks for a hangup and releases the terminal, and the client gets `spawn_failed`. A
   program left held with no owner thread ran on in no list and came back as a terminal nobody
   created at the next brain's start;
@@ -1149,6 +1152,31 @@ the native wall at about 120 terminals from a default macOS shell).
 Measured on the M2 (2026-11-27), a daemon started under `ulimit -S -n 256` with 150 terminals of `sleep`: the
 holder held 163 descriptors and the brain 464, and a terminal's own `ulimit -n` read 256. The
 system's own ceiling is next: macOS allows 511 PTYs in all (`kern.tty.ptmx_max`).
+
+**At the limit** (the hard one, since both raise to it), a process that is handed a descriptor has
+nowhere to put it, and the kernel closes it on the way: a `recvmsg` of `SCM_RIGHTS` into a full
+table fails `EMSGSIZE` on macOS (the bytes stay for the next read) and returns the bytes with
+`MSG_CTRUNC` on Linux. The hold link's reader takes both as "this frame's fds were lost" and hands
+the frame on without them (`link::Msg::lost_fds`); the sender still has its own copies. It used to
+fail there, which ended whichever process was reading:
+
+- **The brain, handed a new terminal's PTY.** `create` answers `spawn_failed` (`termd's engine has
+  no descriptor left for the terminal's PTY (open files: limit 64); its program was hung up`), the
+  holder is told to hang the program up and let it go, and the brain serves on. Before, the brain
+  exited (`hold link: Message too long (os error 40); exiting`), every connection closed, and the
+  next brain restored a terminal nobody had been told of. With one or two descriptors free it is
+  the owner thread's wake that fails, and with three a terminal starts (macOS: a PTY and a pipe).
+- **The holder, handed a saved screen.** It keeps the screens it had, says so once per terminal in
+  its log, and says when one is saved again. Before, it dropped the brain's link. Until that next
+  save lands the status document's `saved_seq` is ahead of what the holder holds: the brain can't
+  tell that a screen it sent found no room.
+- **A starting brain, handed the listener or a terminal.** It can't serve without them: it says
+  which and exits, and the holder's count of failed starts and `brain_failed` take it from there.
+- **A new connection.** `accept` fails (`accept: Too many open files` in the log, retried every
+  100 ms). macOS drops such a connection, so its client reads end of file at once (measured: 51 µs
+  after its `HELLO`); Linux's `accept` leaves it in the backlog until a descriptor frees (its
+  documented behaviour; not run here). Either way the client gets no `ERROR` saying why: one would
+  take a descriptor to send.
 
 ### Process trees
 

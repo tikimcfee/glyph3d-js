@@ -62,6 +62,11 @@ pub const TEST_WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
 /// its program.
 #[cfg(feature = "test-hooks")]
 pub const TEST_NO_OWNER_ID: &str = "g3d-termd-test-no-owner";
+/// With test hooks on, a terminal of this id is asked of the holder while every descriptor this
+/// brain may have is taken, so the PTY the holder hands back has no slot to land in: the kernel
+/// closes it as the brain reads the answer.
+#[cfg(feature = "test-hooks")]
+pub const TEST_FULL_TABLE_ID: &str = "g3d-termd-test-full-table";
 /// With test hooks on, a resize to this size fails as one the emulator could not allocate
 /// would (libghostty refuses no size a request can ask for but by running out of memory).
 #[cfg(feature = "test-hooks")]
@@ -411,11 +416,18 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
     };
     let req = json!({"id": spec.id, "path": plan.path, "argv": plan.argv, "env": plan.env, "cwd": plan.cwd,
         "cols": spec.cols, "rows": spec.rows, "meta": meta});
-    let (handle, slot, pid, master) = reg
-        .hold
-        .spawn(req)
-        .await
-        .map_err(|e| WireError::new(code::SPAWN_FAILED, format!("start {:?}: {e}", plan.shown)))?;
+    #[cfg(feature = "test-hooks")]
+    let full_table: Vec<rustix::fd::OwnedFd> = if reg.cfg.test_hooks && spec.id == TEST_FULL_TABLE_ID {
+        use rustix::fs::{Mode, OFlags, open};
+        std::iter::from_fn(|| open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    let spawned = reg.hold.spawn(req).await;
+    #[cfg(feature = "test-hooks")]
+    drop(full_table);
+    let (handle, slot, pid, master) =
+        spawned.map_err(|e| WireError::new(code::SPAWN_FAILED, format!("start {:?}: {e}", plan.shown)))?;
     reg.marks.set(slot, 0);
     let held = Held {
         handle,

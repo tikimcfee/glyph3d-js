@@ -289,6 +289,8 @@ struct Term {
     killed: bool,
     /// Newest first, at most two.
     snaps: VecDeque<OwnedFd>,
+    /// Its latest saved screen never arrived (no descriptor left for it): said once in the log.
+    snap_lost: bool,
     /// The brain released it; it goes once its program has been reaped.
     released: bool,
     /// The current brain (or the candidate) knows this terminal.
@@ -687,6 +689,7 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
                 tree: tree(&t.tree),
                 killed: t.killed,
                 snaps: t.snaps.iter().map(|&s| own(s)).collect(),
+                snap_lost: false,
                 released: t.released,
                 known: false,
             },
@@ -1308,12 +1311,43 @@ impl Holder {
                     true
                 }
             };
-            for (m, fds) in msgs {
-                self.handle(w, m, fds);
+            for m in msgs {
+                if m.lost_fds {
+                    self.lost_fds(w, &m.body);
+                } else {
+                    self.handle(w, m.body, m.fds);
+                }
             }
             if stop {
                 return;
             }
+        }
+    }
+
+    /// A message whose fds found no room in this holder's descriptor table, so the kernel closed
+    /// them as it delivered it. A saved screen is all a brain sends with one: the terminal keeps
+    /// the screens it had saved, and a crash now restores the newer of those.
+    fn lost_fds(&mut self, w: Who, m: &Value) {
+        if let Some(p) = self.peer(w) {
+            p.last_alive = Instant::now();
+        }
+        let handle = m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let limit = match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+            Some(n) => n.to_string(),
+            None => "unlimited".into(),
+        };
+        match (link::name(m), self.terms.get_mut(&handle)) {
+            ("snapshot", Some(t)) => {
+                // Said once per terminal until one of its screens is saved again.
+                if !std::mem::replace(&mut t.snap_lost, true) {
+                    log(&format!(
+                        "terminal {}: no descriptor left to keep its saved screen (open files: limit {limit}); \
+                         a crash of the brain restores the one before it",
+                        t.id
+                    ));
+                }
+            }
+            (name, _) => log(&format!("hold link: {name:?} arrived without its fds (open files: limit {limit})")),
         }
     }
 
@@ -1457,6 +1491,9 @@ impl Holder {
                 if let (Some(t), Some(fd)) = (self.terms.get_mut(&handle), fds.into_iter().next()) {
                     t.snaps.push_front(fd);
                     t.snaps.truncate(2);
+                    if std::mem::take(&mut t.snap_lost) {
+                        log(&format!("terminal {}: its screen is saved again", t.id));
+                    }
                 }
             }
             "upgrade" if w == Who::Brain => self.start_upgrade(&m),
@@ -1577,6 +1614,7 @@ impl Holder {
                 tree,
                 killed: false,
                 snaps: VecDeque::new(),
+                snap_lost: false,
                 released: false,
                 known: true,
             },

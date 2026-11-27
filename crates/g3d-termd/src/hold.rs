@@ -2,16 +2,13 @@
 //! hands this brain the listening socket, the `seq_marks` page and every terminal, then a reader
 //! thread that routes the holder's messages, and the requests the brain sends it.
 
-use g3d_hold::link::{self, Fill, Reader};
+use g3d_hold::link::{self, Fill, Msg, Reader};
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
-
-/// One hold-link message and the fds that came with it.
-type Msg = (Value, Vec<OwnedFd>);
 
 /// What the holder said at `welcome`.
 pub struct Welcome {
@@ -167,8 +164,16 @@ fn holder_gone() -> ! {
     std::process::exit(1);
 }
 
-/// Blocks until the next message (startup only, before the reader thread exists).
-fn recv(sock: &OwnedFd, rd: &mut Reader) -> (Value, Vec<OwnedFd>) {
+/// This process's open-file limit, for a message about running into it.
+fn nofile() -> String {
+    match rustix::process::getrlimit(rustix::process::Resource::Nofile).current {
+        Some(n) => n.to_string(),
+        None => "unlimited".into(),
+    }
+}
+
+/// Blocks until the next message.
+fn recv(sock: &OwnedFd, rd: &mut Reader) -> Msg {
     loop {
         match rd.next_msg() {
             Ok(Some(m)) => return m,
@@ -195,7 +200,20 @@ pub fn start(fd: i32, engine: &str) -> Start {
         fail(e);
     }
     let mut rd = Reader::default();
-    let (w, fds) = recv(&sock, &mut rd);
+    // What the holder hands a starting brain can't be done without: a brain with no room for it
+    // in its descriptor table says so and leaves, and the holder's count of failed starts and
+    // its `brain_failed` take it from there.
+    let whole = |m: Msg| {
+        if m.lost_fds {
+            fail(format!(
+                "no descriptor left for what the holder hands a brain with {:?} (open files: limit {})",
+                link::name(&m.body),
+                nofile()
+            ));
+        }
+        (m.body, m.fds)
+    };
+    let (w, fds) = whole(recv(&sock, &mut rd));
     if link::name(&w) != "welcome" || fds.len() != 2 {
         fail(format!("expected welcome with 2 fds, got {:?} with {}", link::name(&w), fds.len()));
     }
@@ -235,7 +253,7 @@ pub fn start(fd: i32, engine: &str) -> Start {
         .unwrap_or_else(|e| fail(format!("seq_marks: {e}")));
     let mut terms = Vec::new();
     loop {
-        let (m, fds) = recv(&sock, &mut rd);
+        let (m, fds) = whole(recv(&sock, &mut rd));
         match link::name(&m) {
             "term" => {
                 let mut fds = fds.into_iter();
@@ -278,7 +296,7 @@ impl Start {
     /// `exited` on through `exited`, then starts the reader thread.
     pub fn wait_go(&mut self, exited: &dyn Fn(u32, Exit)) {
         loop {
-            let (m, _fds) = recv(&self.hold.sock, &mut self.reader);
+            let m = recv(&self.hold.sock, &mut self.reader).body;
             match link::name(&m) {
                 "go" => break,
                 "exited" => exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(&m)),
@@ -299,19 +317,20 @@ impl Start {
             .name("hold-link".into())
             .spawn(move || {
                 loop {
-                    let (m, fds) = recv(&h.sock, &mut reader);
-                    match link::name(&m) {
+                    let msg = recv(&h.sock, &mut reader);
+                    let m = &msg.body;
+                    match link::name(m) {
                         "spawned" => {
                             let req = m.get("req").and_then(Value::as_u64).unwrap_or(0);
                             if let Some(tx) = h.pending.lock().unwrap().remove(&req) {
-                                let _ = tx.send((m, fds));
+                                let _ = tx.send(msg);
                             }
                         }
                         "exited" => {
-                            exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(&m))
+                            exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(m))
                         }
                         _ => {
-                            let _ = ctl_tx.send(m);
+                            let _ = ctl_tx.send(msg.body);
                         }
                     }
                 }
@@ -340,12 +359,35 @@ impl Hold {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(n, tx);
         self.send(&req, &[]);
-        let (m, fds) = rx.await.map_err(|_| "the holder did not answer".to_owned())?;
+        let Msg { body: m, fds, lost_fds } = rx.await.map_err(|_| "the holder did not answer".to_owned())?;
         if let Some(e) = m.get("error").and_then(Value::as_str) {
             return Err(e.to_owned());
         }
         let u = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
-        let master = fds.into_iter().next().ok_or("spawned without a master fd")?;
+        let Some(master) = fds.into_iter().next() else {
+            // The holder started the program and holds it, and this brain has no PTY to serve it
+            // through: it ends here, before anyone was told of a terminal.
+            self.unowned(&m);
+            return Err(if lost_fds {
+                format!(
+                    "termd's engine has no descriptor left for the terminal's PTY (open files: limit {}); \
+                     its program was hung up",
+                    nofile()
+                )
+            } else {
+                "the holder sent no PTY; its program was hung up".to_owned()
+            });
+        };
         Ok((u("handle"), u("slot"), u("pid"), master))
+    }
+
+    /// Ends the program of a `spawned` that came without its PTY: hung up, and the holder's hold
+    /// on it released. Left held it would run on in no list and come back as a terminal nobody
+    /// created at the next brain's start.
+    fn unowned(&self, spawned: &Value) {
+        let Some(handle) = spawned.get("handle").and_then(Value::as_u64) else { return };
+        crate::log(&format!("terminal handle {handle}: its PTY did not arrive; hanging up its program"));
+        self.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
+        self.send(&json!({"m": "release", "handle": handle}), &[]);
     }
 }
