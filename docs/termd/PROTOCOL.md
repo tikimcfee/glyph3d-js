@@ -245,7 +245,7 @@ Error codes, the same for every op:
 | `not_owner` | the op needs the `own` role |
 | `alt_screen` | `view` on a terminal showing its alternate screen, which has no scrollback |
 | `spawn_failed` | the program could not be started; `message` says why |
-| `too_large` | a frame or a field exceeded a limit |
+| `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
 | `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
@@ -487,6 +487,12 @@ each `mode: "raw"` subscriber also receives a live `REPAINT` right after `size` 
 same `seq`, so viewers without scrollback get the history rows pulled back onto the
 screen. Every byte from that `seq` on was produced at the new size. A resize to the current
 size does nothing and sends no event.
+
+A size the emulator can't make room for is `too_large`, and nothing changed: the terminal
+and its PTY keep their size and no event is sent. The same holds wherever a size is set: a
+`take` with `cols`/`rows` that fails so leaves the owner the owner, and a `subscribe` as
+`own` that fails so makes no subscription. (No size in range is refused but by the daemon
+running out of memory.)
 
 The size belongs to the owner. A subscriber whose own window is a different size sees
 the owner's size in `size` events and draws within it: in raw mode, a bigger window

@@ -1236,3 +1236,61 @@ fn a_capture_too_large_as_json_is_refused_and_the_connection_stays() {
     assert!(frame::json_len(&fits) <= max - 64, "{} B", frame::json_len(&fits));
     assert!(frame::json_len(&fits) > max * 9 / 10, "the capture that fits is near the limit");
 }
+
+/// A resize the emulator can't make is an error to whoever asked, and changes nothing: not the
+/// size, not the PTY's, not who owns the terminal, and no `size` event goes out. libghostty
+/// refuses no size a request may ask for except by running out of memory, so a test hook's size
+/// stands in for that (`TEST_RESIZE_FAILS` in owner.rs).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_resize_the_emulator_refuses_is_an_error_and_changes_nothing() {
+    const REFUSED: (u16, u16) = (4093, 4091);
+    let d = Daemon::start();
+    let mut a = d.client();
+    create(&mut a, "t", &["sh", "-c", "printf READY; exec sleep 100"], 80, 24);
+    let sa: SubscribeReply = a.request(sub_req("t", Mode::Raw, Role::Own, None, None)).unwrap();
+    let mut seen = Seen::default();
+    read_until(&mut a, &mut seen, 10, |s| contains(&s.bytes, b"READY"));
+    let size = |c: &mut Client| {
+        let l: ListReply = c.request(Op::List).unwrap();
+        let t = &l.terminals[0];
+        (t.cols, t.rows, t.subscribers)
+    };
+    let still = (80, 24, SubscriberCounts { own: 1, attach: 1, watch: 0 });
+
+    // `resize`, from the owner.
+    let mut b = d.client();
+    let sb = subscribe(&mut b, "t", Role::Attach, None);
+    let err = a
+        .request::<Empty>(Op::Resize(Resize { handle: sa.handle, cols: REFUSED.0, rows: REFUSED.1 }))
+        .expect_err("a resize the emulator refused was answered ok");
+    assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
+    assert!(err.to_string().contains("4093x4091") && err.to_string().contains("still 80x24"), "{err}");
+    assert_eq!(size(&mut a), still);
+
+    // `take` with that size: the owner stays the owner.
+    let err = b
+        .request::<TakeReply>(Op::Take(Take { handle: sb.handle, cols: Some(REFUSED.0), rows: Some(REFUSED.1) }))
+        .expect_err("a take whose resize the emulator refused was answered ok");
+    assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
+    assert_eq!(size(&mut a), still);
+
+    // `subscribe` as `own` with that size: no subscription, and the owner stays the owner.
+    let mut c = d.client();
+    let err = c
+        .request::<SubscribeReply>(sub_req("t", Mode::Raw, Role::Own, None, Some(REFUSED)))
+        .expect_err("a subscribe whose resize the emulator refused was answered ok");
+    assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
+    assert_eq!(size(&mut a), still);
+
+    // The owner still owns: its next resize works, and it is the first `size` anyone hears.
+    let _: Empty = a.request(Op::Resize(Resize { handle: sa.handle, cols: 90, rows: 20 })).unwrap();
+    for (who, c) in [("the owner", &mut a), ("the attached client", &mut b)] {
+        let mut seen = Seen::default();
+        read_until(c, &mut seen, 10, |s| s.events.iter().any(|e| matches!(e, Event::Size { .. })));
+        let sizes: Vec<&Event> = seen.events.iter().filter(|e| matches!(e, Event::Size { .. })).collect();
+        assert!(matches!(sizes[0], Event::Size { cols: 90, rows: 20, .. }), "{who} heard {sizes:?}");
+        assert!(!seen.events.iter().any(|e| matches!(e, Event::Role { .. })), "{who} heard a role change");
+    }
+    assert_eq!(size(&mut a), (90, 20, SubscriberCounts { own: 1, attach: 1, watch: 0 }));
+}

@@ -57,6 +57,10 @@ pub const TEST_PANIC_INPUT: &[u8] = b"\x00g3d-termd-test-panic\x00";
 /// With test hooks on, an `INPUT` of these bytes stops the brain's heartbeat (the watchdog test).
 #[cfg(feature = "test-hooks")]
 pub const TEST_WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
+/// With test hooks on, a resize to this size fails as one the emulator could not allocate
+/// would (libghostty refuses no size a request can ask for but by running out of memory).
+#[cfg(feature = "test-hooks")]
+pub const TEST_RESIZE_FAILS: (u16, u16) = (4093, 4091);
 
 /// Daemon-wide settings every terminal reads.
 pub struct Config {
@@ -528,6 +532,14 @@ struct Fx {
     pwd: Cell<bool>,
     /// cols, rows, cell width px, cell height px.
     size: Cell<(u16, u16, u32, u32)>,
+}
+
+/// A resize `set_size` made, for `announce_size` to tell the subscribers.
+struct Resized {
+    cols: u16,
+    rows: u16,
+    /// It grew a primary screen that had scrollback: history rows came back onto the screen.
+    pulled_scrollback: bool,
 }
 
 struct ViewState {
@@ -1426,10 +1438,14 @@ impl Owner {
         }
     }
 
-    fn resize(&mut self, cols: u16, rows: u16) {
+    /// Puts the emulator and the PTY at `cols` x `rows`, as one step at one point in the byte
+    /// stream, and tells nobody yet (`announce_size` does). `Ok(None)`: it is that size already.
+    /// `Err`: the emulator could not take the size, and nothing changed: the caller answers its
+    /// request with the error, never `ok`.
+    fn set_size(&mut self, cols: u16, rows: u16) -> Result<Option<Resized>, String> {
         let (old_cols, old_rows) = self.cols_rows();
         if (old_cols, old_rows) == (cols, rows) {
-            return;
+            return Ok(None);
         }
         // Bytes the program wrote before the resize were written at the old size.
         if self.reading() {
@@ -1439,9 +1455,15 @@ impl Owner {
         let sb_before = self.term.scrollback_rows().unwrap_or(0);
         let alt = self.modes.alt;
         let (_, _, cw, ch) = self.fx.size.get();
+        let refused =
+            |why: String| format!("the emulator could not resize to {cols}x{rows}: {why}; still {old_cols}x{old_rows}");
+        #[cfg(feature = "test-hooks")]
+        if self.reg.cfg.test_hooks && (cols, rows) == TEST_RESIZE_FAILS {
+            return Err(refused("test hook".into()));
+        }
         if let Err(e) = self.term.resize(cols, rows, cw, ch) {
             crate::log(&format!("terminal {}: resize {cols}x{rows}: {e}", self.tref.id));
-            return;
+            return Err(refused(e.to_string()));
         }
         if let Some(m) = &self.master {
             let _ = rustix::termios::tcsetwinsize(m, spawn::winsize(cols, rows));
@@ -1452,15 +1474,20 @@ impl Owner {
             info.cols = cols;
             info.rows = rows;
         }
-        self.event_all(false, &Event::Size { cols, rows, seq: self.seq });
         // Growing width or height on the primary screen while scrollback is non-empty pulls
         // history rows onto the active grid that a zero-scrollback (or late) raw viewer never
-        // held; follow `size` with a live repaint at the same `seq`.
+        // held: `announce_size` follows `size` with a live repaint at the same `seq`.
         let pulled_scrollback = !alt && sb_before > 0 && (cols > old_cols || rows > old_rows);
+        Ok(Some(Resized { cols, rows, pulled_scrollback }))
+    }
+
+    /// Tells every subscriber of a resize `set_size` made: the `size` event at its `seq`, then a
+    /// live repaint for a subscriber that was scrolled back and, when the resize pulled scrollback
+    /// onto the screen, for every raw one.
+    fn announce_size(&mut self, r: Resized) {
+        self.event_all(false, &Event::Size { cols: r.cols, rows: r.rows, seq: self.seq });
         for i in 0..self.subs.len() {
-            if self.subs[i].view.take().is_some()
-                || (pulled_scrollback && self.subs[i].mode == Mode::Raw)
-            {
+            if self.subs[i].view.take().is_some() || (r.pulled_scrollback && self.subs[i].mode == Mode::Raw) {
                 self.push_live_repaint(i, 0);
             }
         }
@@ -1519,13 +1546,22 @@ impl Owner {
                         return false;
                     }
                 };
+                // The resize comes first because it can fail, and then nothing may have changed:
+                // no owner demoted, no subscription made.
+                let resized = match size.map(|(c, r)| self.set_size(c, r)).transpose() {
+                    Ok(r) => r.flatten(),
+                    Err(e) => {
+                        reply_err(out, req, code::TOO_LARGE, e);
+                        return false;
+                    }
+                };
                 // The old owner hears `role`, then `size`. The new subscriber joins after
                 // the resize: its reply and repaint carry the size.
                 if s.role == Role::Own {
                     self.demote_owners(None);
                 }
-                if let Some((c, r)) = size {
-                    self.resize(c, r);
+                if let Some(r) = resized {
+                    self.announce_size(r);
                 }
                 self.subs.push(Sub {
                     conn,
@@ -1587,12 +1623,20 @@ impl Owner {
                         return false;
                     }
                 };
+                // A take that can't have its size is no take: the owner stays the owner.
+                let resized = match size.map(|(c, r)| self.set_size(c, r)).transpose() {
+                    Ok(r) => r.flatten(),
+                    Err(e) => {
+                        reply_err(out, req, code::TOO_LARGE, e);
+                        return false;
+                    }
+                };
                 // The old owner hears `role`, then `size`; the taker gets its reply, then `size`.
                 self.make_owner(i);
                 self.update_counts();
                 reply_ok(out, req, &TakeReply { role: Role::Own });
-                if let Some((c, r)) = size {
-                    self.resize(c, r);
+                if let Some(r) = resized {
+                    self.announce_size(r);
                 }
                 true
             }
@@ -1613,9 +1657,19 @@ impl Owner {
                     reply_err(out, req, code::BUSY, "termd is upgrading; resize after it");
                     return false;
                 }
-                self.resize(cols, rows);
-                reply_ok(out, req, &Empty {});
-                true
+                match self.set_size(cols, rows) {
+                    Ok(resized) => {
+                        if let Some(r) = resized {
+                            self.announce_size(r);
+                        }
+                        reply_ok(out, req, &Empty {});
+                        true
+                    }
+                    Err(e) => {
+                        reply_err(out, req, code::TOO_LARGE, e);
+                        false
+                    }
+                }
             }
             TermOp::Repaint { history_rows } => {
                 let Some(i) = self.sub_index(conn) else {

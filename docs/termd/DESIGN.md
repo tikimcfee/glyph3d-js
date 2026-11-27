@@ -29,7 +29,9 @@ What exists on branch `termd`, and where it departs from the plan below:
   `test-hooks` (the tests' alone: `cargo test --features g3d-termd/test-hooks`; `make` and release
   builds have none), armed by `G3D_TERMD_TEST_HOOKS=1`: an `INPUT`
   of one magic string panics that terminal's owner thread (the panic-boundary test), another stops
-  the brain's heartbeat (the watchdog test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
+  the brain's heartbeat (the watchdog test); a resize to one magic size fails as a size the emulator
+  could not make room for (the refused-resize test: libghostty refuses no size in range but by
+  running out of memory); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
   a brain reports (the cross-engine handoff test); `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
