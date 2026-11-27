@@ -69,7 +69,7 @@ pub fn live(t: &mut Term, history_rows: u32) -> Vec<u8> {
             Format::Vt,
             Extras::NONE,
             true,
-            false,
+            true,
         );
         out.extend_from_slice(&hist);
         out.extend_from_slice(b"\x1b[0m\r\n");
@@ -87,6 +87,9 @@ pub fn live(t: &mut Term, history_rows: u32) -> Vec<u8> {
     if sync {
         let _ = t.set_mode(Mode::SYNC_OUTPUT, false);
     }
+    // `unwrap: true` omits hard `\r\n` after soft-wrapped rows so a viewer's autowrap (set on by
+    // PREAMBLE, or restored by `Extras::ALL`) reconstructs `row.wrap` rather than turning every
+    // wrapped line into hard line breaks.
     let screen = format_range(
         t,
         Point::Active(Coordinate { x: 0, y: 0 }),
@@ -94,7 +97,7 @@ pub fn live(t: &mut Term, history_rows: u32) -> Vec<u8> {
         Format::Vt,
         Extras::ALL & !Extras::PALETTE,
         false,
-        false,
+        true,
     );
     if sync {
         let _ = t.set_mode(Mode::SYNC_OUTPUT, true);
