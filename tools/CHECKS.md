@@ -965,7 +965,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
   the `ERROR`'s message), `stop` telling them as its reply goes out (the best of three runs under
   100 ms: a sleep's 200 ms fails all three) and an asker that follows hearing it in its last
-  document, input
+  document, a `create` refused `busy` for as long as a `stop` is ending a program that ignores
+  `SIGHUP`, input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,

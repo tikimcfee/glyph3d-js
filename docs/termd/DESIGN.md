@@ -463,6 +463,13 @@ feature `status`.
   the document as `daemon.exit_reason`, the `ERROR` in its message. A viewer shows "stopped" or
   "idle, gone" from the word instead of guessing from what it saw last; `g3d status` prints it
   (`exiting (idle)`).
+- Leaving starts by refusing `create` (`busy`), under the lock a create holds while it runs
+  (`Server::stop_creating`): `stop` and `SIGTERM` end every terminal before anything else, which
+  takes as long as the slowest program takes to die, and a create from another connection in that
+  time started a program the leaving then swept away, its subscribers given no `exit` (found
+  reading `stop`; measured with a program that ignores `SIGHUP` and `--kill-term-after-ms` 1500:
+  eight terminals created up to 1.4 s into a stop). The idle exit looks again with creates held
+  off, and stays if a terminal was made since it looked.
 - `stop` leaves as soon as it has replied. It used to sleep 200 ms between the reply and telling
   anyone else (measured: an idle connection's `ERROR` and a follower's last document 202 to 204 ms
   after the asker's reply, three runs). Ending the terminals was never the reason: that is done,

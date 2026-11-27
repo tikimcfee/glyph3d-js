@@ -1980,3 +1980,70 @@ fn a_holder_past_half_its_open_file_limit_hands_its_terminals_to_the_next_brain(
     assert_eq!(st.daemon.brain.last_start.restored.exact as usize, TERMINALS, "each from its newest saved screen");
     assert!(!d.log().contains("panicked"), "{}", d.log());
 }
+
+/// Nothing is created in a namespace that is leaving. `stop` ends every terminal before it
+/// answers, and a program that ignores `SIGHUP` holds that for the close rule's next step; a
+/// `create` from another connection in that time used to start a program the leaving then swept
+/// away with no `exit` to anyone. It answers `busy` from the moment the namespace starts leaving,
+/// and what was created before that ends like any terminal.
+#[test]
+fn a_create_while_the_namespace_is_leaving_is_refused() {
+    let mut d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "1500"]);
+    let mut c = d.client();
+    // It ignores the hangup, and so does what it execs: the close rule's SIGTERM ends it, 1.5 s on.
+    create(&mut c, "stubborn", &["sh", "-c", "trap '' HUP; echo deaf; exec sleep 100"], 40, 5);
+    let until = Instant::now() + Duration::from_secs(10);
+    while c.request::<ListReply>(Op::List).unwrap().terminals[0].seq == 0 {
+        assert!(Instant::now() < until, "the program never said it had set its trap");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut asker = d.client();
+    asker.send_request(Op::Stop).unwrap();
+    let asked = Instant::now();
+    let (mut made, mut refused) = (Vec::new(), Vec::new());
+    let end = loop {
+        let id = format!("late{}", made.len() + refused.len());
+        let req = Op::Create(Create {
+            id,
+            argv: Some(vec!["sleep".into(), "100".into()]),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        });
+        match c.request::<CreateReply>(req) {
+            // The stop had not been read yet: a terminal like any other, ended with the rest.
+            Ok(r) => made.push((r.pid, asked.elapsed())),
+            Err(e) if e.code() == Some(code::BUSY) => refused.push(e.to_string()),
+            // The namespace has gone. A request written into a closed socket fails as a write:
+            // what the daemon said last is still there to read.
+            Err(e) if e.code().is_none() => {
+                break loop {
+                    if let Err(e) = c.next_frame() {
+                        break e;
+                    }
+                };
+            }
+            Err(e) => break e,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(end.code(), Some(code::EXITING), "the connection ended with {end:?}");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(1000),
+        "the stubborn program held the stop: {:?}",
+        asked.elapsed()
+    );
+    assert!(
+        refused.len() >= 3 && refused[0].contains("leaving"),
+        "creates while the terminals were being ended: {} refused, {} made ({made:?})",
+        refused.len(),
+        made.len()
+    );
+    // What was made was made before the stop was read, not during it.
+    assert!(made.iter().all(|(_, at)| *at < Duration::from_millis(500)), "{made:?}");
+    let reply = asker.read_frame().expect("the asker's reply");
+    assert_eq!(reply.ty, ty::REPLY, "the asker's stop was answered");
+    d.stop();
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(made.iter().all(|(p, _)| !alive(*p)), "a program outlived the namespace: {made:?}");
+}

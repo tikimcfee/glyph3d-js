@@ -59,6 +59,10 @@ pub struct Server {
     /// Connections that only follow status (and ping): they don't keep an empty daemon alive.
     passive: AtomicUsize,
     env: Arc<env::Policy>,
+    /// The namespace is leaving (`stop`, the holder's `SIGTERM`, the idle exit): `create` answers
+    /// `busy` from here on. Set under `create_lock`, so a create already running has its terminal
+    /// in the registry before the leaving ends every terminal.
+    leaving: AtomicBool,
 }
 
 impl Server {
@@ -69,6 +73,21 @@ impl Server {
 
     fn status_doc(&self) -> Status {
         self.hub.build(&self.reg, self.conns.load(SeqCst) as u64, self.env.status(), None)
+    }
+
+    /// The first step of leaving: no terminal is created from here on. A `create` that was
+    /// running finishes first, so the ending of every terminal that follows includes its own; one
+    /// that comes later is refused. Without it a create could land while the others were being
+    /// ended (as long as a program takes to die of the close rule) and start a program in a
+    /// namespace on its way out, whose subscribers would get no `exit`. `still`, checked with
+    /// creates held off, lets the idle exit change its mind: a terminal made since it looked.
+    async fn stop_creating(&self, still: impl FnOnce() -> bool) -> bool {
+        let _g = self.create_lock.lock().await;
+        if !still() {
+            return false;
+        }
+        self.leaving.store(true, SeqCst);
+        true
     }
 }
 
@@ -436,6 +455,7 @@ async fn run(
         hub,
         passive: AtomicUsize::new(0),
         env,
+        leaving: AtomicBool::new(false),
     });
 
     // The status tick: rate samples always; with followers, one document per tick to each one due.
@@ -478,6 +498,7 @@ async fn run(
             while let Some(m) = ctl.recv().await {
                 match g3d_hold::link::name(&m) {
                     "shutdown" => {
+                        srv.stop_creating(|| true).await;
                         crate::log(&format!(
                             "the holder is ending the namespace: killing {} terminal(s)",
                             srv.reg.len()
@@ -514,7 +535,8 @@ async fn run(
                 // A leftover keeps the namespace: its end would end the person's job.
                 if srv.reg.len() == 0 && srv.active_conns() == 0 && !srv.hub.has_leftovers() {
                     let since = *idle_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= idle_exit {
+                    let idle = || srv.reg.len() == 0 && srv.active_conns() == 0 && !srv.hub.has_leftovers();
+                    if since.elapsed() >= idle_exit && srv.stop_creating(idle).await {
                         end_namespace(
                             &srv,
                             exit_reason::IDLE,
@@ -831,6 +853,10 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 reply_err(&c.out, req, code::BUSY, "termd is upgrading; create after it");
                 return Flow::Continue;
             }
+            if srv.leaving.load(SeqCst) {
+                reply_err(&c.out, req, code::BUSY, "the namespace is leaving; nothing is created in it");
+                return Flow::Continue;
+            }
             if let Some(t) = srv.reg.by_id(&spec.id) {
                 if adopt {
                     let i = t.info.lock().unwrap().clone();
@@ -987,8 +1013,9 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             }
         }
         Op::Stop => {
-            crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             let _ = srv.accepting.send(false);
+            srv.stop_creating(|| true).await;
+            crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             owner::kill_all(&srv.reg).await;
             // The asker hears it as every other connection does, after its reply, and they hear
             // it now. Leaving from here, with this connection still among the server's, is what

@@ -248,7 +248,7 @@ Error codes, the same for every op:
 | `alt_screen` | `view` on a terminal showing its alternate screen, which has no scrollback |
 | `spawn_failed` | the program could not be started; `message` says why |
 | `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
-| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff) |
+| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
 | `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
@@ -1149,8 +1149,11 @@ counts it (`unseen`, `restored`).
 ## A namespace that leaves (1.6)
 
 A namespace ends on purpose in three ways: `stop`, `SIGTERM` to its holder, and the idle exit
-([Transport](#transport)). Its terminals are ended first, so their subscribers get `exit` and
-`closed` as for any terminal. Then every connection is told and closed:
+([Transport](#transport)). From the moment it starts leaving it creates nothing: a `create`
+answers `busy` (one already running finishes first, and its terminal ends with the rest). Its
+terminals are ended next, so their subscribers get `exit` and `closed` as for any terminal; that
+takes as long as the slowest program takes to end by the close rule ([`kill`](#kill)). Then every
+connection is told and closed:
 
 - a connection that follows the status document gets its last document, `daemon.exiting: true`
   with `daemon.exit_reason` ([`status_follow`](#status_follow-status_unfollow-11));
