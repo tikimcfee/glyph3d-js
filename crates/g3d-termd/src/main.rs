@@ -10,6 +10,7 @@
 
 mod blob;
 mod env;
+mod fds;
 mod hold;
 mod keys;
 mod mouse;

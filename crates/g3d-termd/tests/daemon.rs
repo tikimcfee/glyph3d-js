@@ -1851,11 +1851,10 @@ fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
     unharmed(&mut c, "the hook's full table");
 
     // And with no hook: the brain's table filled by what fills it in use, idle connections, until
-    // one is not welcomed (macOS drops a connection its accept had no descriptor for; Linux
-    // leaves it waiting, so that one times out).
-    let connect = |ms: u64| -> Option<Client> {
+    // one is refused (`ERROR` `no_descriptors`: the brain's spare descriptor is all that is left).
+    let connect = || -> Option<Client> {
         let s = std::os::unix::net::UnixStream::connect(&d.socket).ok()?;
-        s.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         Client::handshake(s, "filler").ok()
     };
     let connections =
@@ -1868,23 +1867,12 @@ fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
         }
     };
     let mut fill = Vec::new();
-    while let Some(f) = connect(700) {
+    while let Some(f) = connect() {
         fill.push(f);
         assert!(fill.len() < HARD as usize, "{} connections under a hard limit of {HARD}", fill.len());
     }
     println!("the brain was full after {} idle connections", fill.len());
     assert!(fill.len() > 8, "the brain was full after {} connections", fill.len());
-    // One that was not welcomed may still wait in the backlog, closed. Make room for it, then
-    // take the room back: the brain is full again and nothing waits to be accepted.
-    drop(fill.pop());
-    let until = Instant::now() + Duration::from_secs(10);
-    fill.push(loop {
-        if let Some(f) = connect(700) {
-            break f;
-        }
-        assert!(Instant::now() < until, "no connection once one was closed\n{}", d.log());
-        std::thread::sleep(Duration::from_millis(20));
-    });
     settle(&mut c, 1 + fill.len());
 
     let mut refused = Vec::new();
@@ -1919,6 +1907,35 @@ fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
     assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
 }
 
+/// What `TWO_SCREENS` runs: it prints, waits for a line, and prints again.
+const TWO_SCREENS: &str = "echo one; read line; echo two; exec sleep 100";
+
+/// Leaves the holder two saved screens of every terminal (each running `TWO_SCREENS`, subscribed
+/// by `c` on `handles`): the most a starting brain is handed for one. The first is saved, a line
+/// is typed, the second is saved; `saved_seq` reaching `seq` twice is the proof.
+fn two_saved_screens_each(d: &Daemon, c: &mut Client, handles: &[u32]) {
+    let all_saved = |c: &mut Client, past: &[u64]| -> Vec<u64> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut st = c.request::<StatusReply>(Op::Status).unwrap().status;
+            assert_eq!(st.terminals.len(), handles.len(), "{}", d.log());
+            st.terminals.sort_by_key(|t| t.handle);
+            let saved: Vec<u64> = st.terminals.iter().map(|t| t.saved_seq.unwrap_or(0)).collect();
+            if st.terminals.iter().zip(past).all(|(t, p)| t.saved_seq == Some(t.seq) && t.seq > *p) {
+                return saved;
+            }
+            assert!(Instant::now() < until, "not every terminal saved its screen: {saved:?}\n{}", d.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let first = all_saved(c, &vec![0; handles.len()]);
+    for h in handles {
+        c.input(*h, b"\r").unwrap();
+    }
+    let second = all_saved(c, &first);
+    assert!(first.iter().zip(&second).all(|(a, b)| b > a), "two saves each: {first:?} then {second:?}");
+}
+
 /// A holder hands every terminal to its next brain without spending a descriptor on it. It used
 /// to `dup` each one it sent (the listener, every PTY, every saved screen), so a brain's restart
 /// cost it as many again as it held, and a holder past half its open-file limit died of the first
@@ -1945,38 +1962,15 @@ fn a_holder_past_half_its_open_file_limit_hands_its_terminals_to_the_next_brain(
     let mut c = d.client();
     let instance = c.welcome.instance.clone().unwrap();
     let brain = c.welcome.pid.unwrap();
-    // Each prints, waits for a line, and prints again: two screens to save, a snapshot apart.
     let mut handles = Vec::new();
     let mut pids = Vec::new();
     for i in 0..TERMINALS {
         let id = format!("t{i}");
-        let script = "echo one; read line; echo two; exec sleep 100";
-        pids.push(create(&mut c, &id, &["sh", "-c", script], 40, 5).pid);
+        pids.push(create(&mut c, &id, &["sh", "-c", TWO_SCREENS], 40, 5).pid);
         let s: SubscribeReply = c.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
         handles.push(s.handle);
     }
-    // Every terminal's screen saved at its current seq, past `past`: the seqs they were saved at.
-    let all_saved = |c: &mut Client, past: &[u64]| -> Vec<u64> {
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let mut st = c.request::<StatusReply>(Op::Status).unwrap().status;
-            assert_eq!(st.terminals.len(), TERMINALS, "{}", d.log());
-            st.terminals.sort_by_key(|t| t.handle);
-            let saved: Vec<u64> = st.terminals.iter().map(|t| t.saved_seq.unwrap_or(0)).collect();
-            let done = st.terminals.iter().zip(past).all(|(t, p)| t.saved_seq == Some(t.seq) && t.seq > *p);
-            if done {
-                return saved;
-            }
-            assert!(Instant::now() < until, "not every terminal saved its screen: {saved:?}\n{}", d.log());
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
-    let first = all_saved(&mut c, &vec![0; TERMINALS]);
-    for h in &handles {
-        c.input(*h, b"\r").unwrap();
-    }
-    let second = all_saved(&mut c, &first);
-    assert!(first.iter().zip(&second).all(|(a, b)| b > a), "two saves each: {first:?} then {second:?}");
+    two_saved_screens_each(&d, &mut c, &handles);
 
     unsafe { libc::kill(brain as i32, libc::SIGKILL) };
     let mut c = d.reconnect(&instance);
@@ -2113,4 +2107,146 @@ fn a_resize_reads_a_bounded_amount_ahead_of_itself() {
     assert!(ahead.iter().all(|n| *n <= BOUND), "a take read more than {BOUND} B ahead of its resize: {ahead:?}");
     // And it did read ahead: the PTY held what `yes` had written when it was stopped.
     assert!(ahead.iter().any(|n| *n > 0), "no take read the bytes waiting in the PTY: {ahead:?}");
+}
+
+/// A brain with no descriptor for another connection says so: `ERROR` `no_descriptors`, then the
+/// close. It used to say nothing: with its table full `accept` fails, and macOS then drops the
+/// connection (its client read end of file, as from a crash) while Linux leaves it waiting in the
+/// backlog (its client waited for a `WELCOME` that could not come). The brain keeps one
+/// descriptor spare, and gives up its slot for as long as a refusal takes.
+#[test]
+fn a_brain_with_no_descriptor_for_a_connection_says_so() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let brain = c.welcome.pid.unwrap();
+    create(&mut c, "kept", &["sleep", "100"], 80, 24);
+    // A connection, welcomed or not within two seconds (a daemon that says nothing is a timeout).
+    let attempt = || -> Result<Client, g3d::client::ClientError> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket)?;
+        // macOS refuses the option (EINVAL) on a socket its peer has already closed, which a
+        // refusal can have done by now; what the peer sent is still there to read, at once.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        Client::handshake(s, "filler")
+    };
+    let mut fill = Vec::new();
+    let refusal = loop {
+        match attempt() {
+            Ok(f) => fill.push(f),
+            Err(e) => break e,
+        }
+        assert!(fill.len() < HARD as usize, "{} connections under a hard limit of {HARD}", fill.len());
+    };
+    assert_eq!(refusal.code(), Some(code::NO_DESCRIPTORS), "the first one too many: {refusal:?}\n{}", d.log());
+    assert!(refusal.to_string().contains(&format!("open-file limit is {HARD}")), "{refusal}");
+    assert!(fill.len() > 8, "the brain was full after {} connections", fill.len());
+
+    // And every one after it, at once: none dropped, none left waiting, the spare back each time.
+    let mut slowest = Duration::ZERO;
+    for i in 0..100 {
+        let t = Instant::now();
+        let e = attempt().err().unwrap_or_else(|| panic!("connection {i} past the limit was welcomed"));
+        assert_eq!(e.code(), Some(code::NO_DESCRIPTORS), "connection {i} past the limit: {e:?}\n{}", d.log());
+        slowest = slowest.max(t.elapsed());
+    }
+    println!("{} connections fit; 100 more were each refused within {slowest:?}", fill.len());
+    assert!(slowest < Duration::from_secs(1), "a refusal took {slowest:?}");
+
+    // The brain is as it was, and says in its status document what it did.
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!((st.daemon.brain.pid, st.daemon.connections as usize), (brain, 1 + fill.len()));
+    let said = st.errors.iter().find(|e| e.code == code::NO_DESCRIPTORS).unwrap_or_else(|| panic!("{:?}", st.errors));
+    assert!(said.message.contains("refused"), "{said:?}");
+
+    // One connection closes, and the next is welcomed.
+    drop(fill.pop());
+    let until = Instant::now() + Duration::from_secs(5);
+    while attempt().is_err() {
+        assert!(Instant::now() < until, "no connection was welcomed once one had closed\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No refusal is lost while terminals save their screens. To refuse a connection the brain gives
+/// its spare descriptor up for two system calls; an owner thread making a screen's blob in that
+/// moment took it, `accept` failed, and on macOS the connection was dropped unanswered (7 to 9 of
+/// 4000, with eight terminals saving every 5 ms). The brain's own allocations now wait out those
+/// two calls. Every attempt here is answered: the refusal, or a `WELCOME` when a descriptor
+/// happened to be free.
+#[test]
+fn no_refusal_is_lost_while_terminals_save_their_screens() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    const ATTEMPTS: u32 = 4000;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "5"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    // Each prints every few milliseconds, so each has a screen to save at every interval.
+    for i in 0..6 {
+        create(&mut c, &format!("busy{i}"), &["sh", "-c", "while :; do echo tick; sleep 0.002; done"], 40, 5);
+    }
+    let attempt = || -> Result<Client, g3d::client::ClientError> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket)?;
+        // macOS refuses the option (EINVAL) on a socket its peer has already closed, which a
+        // refusal can have done by now; what the peer sent is still there to read, at once.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        Client::handshake(s, "filler")
+    };
+    // To the limit: idle connections until one is refused.
+    let mut fill = Vec::new();
+    loop {
+        match attempt() {
+            Ok(f) => fill.push(f),
+            Err(e) => {
+                assert_eq!(
+                    e.code(),
+                    Some(code::NO_DESCRIPTORS),
+                    "after {} connections: {e:?}\n{}",
+                    fill.len(),
+                    d.log()
+                );
+                break;
+            }
+        }
+        assert!(fill.len() < HARD as usize);
+    }
+    let (mut told, mut welcomed, mut lost) = (0u32, 0u32, Vec::new());
+    for _ in 0..ATTEMPTS {
+        match attempt() {
+            Ok(_) => welcomed += 1,
+            Err(e) if e.code() == Some(code::NO_DESCRIPTORS) => told += 1,
+            Err(e) => lost.push(e.to_string()),
+        }
+    }
+    println!("{ATTEMPTS} connections at the limit: {told} refused, {welcomed} welcomed, {} unanswered", lost.len());
+    assert!(
+        lost.is_empty(),
+        "{} of {ATTEMPTS} got no answer: {:?}\n{}",
+        lost.len(),
+        &lost[..lost.len().min(3)],
+        d.log()
+    );
+    assert!(told > ATTEMPTS / 20, "the brain was not at its limit: {told} refused, {welcomed} welcomed");
 }

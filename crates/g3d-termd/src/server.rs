@@ -3,6 +3,7 @@
 //! the upgrade handoff. No terminal state lives here (DESIGN.md, "Threading").
 
 use crate::env;
+use crate::fds;
 use crate::hold::{self, Hold, Told};
 use crate::out::ConnOut;
 use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef, reply_err, reply_ok};
@@ -16,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -63,6 +65,9 @@ pub struct Server {
     /// `busy` from here on. Set under `create_lock`, so a create already running has its terminal
     /// in the registry before the leaving ends every terminal.
     leaving: AtomicBool,
+    /// The descriptors this brain holds that are no terminal's and no connection's, counted
+    /// once at its start: what the arithmetic of its limit starts from (`near_limit`).
+    fd_base: u64,
 }
 
 impl Server {
@@ -81,6 +86,13 @@ impl Server {
     /// ended (as long as a program takes to die of the close rule) and start a program in a
     /// namespace on its way out, whose subscribers would get no `exit`. `still`, checked with
     /// creates held off, lets the idle exit change its mind: a terminal made since it looked.
+    /// Whether this brain is near its open-file limit, by arithmetic (no system call): what it
+    /// holds for its terminals and connections against the limit.
+    fn near_limit(&self) -> bool {
+        let held = self.fd_base + self.conns.load(SeqCst) as u64 + self.reg.len() as u64 * fds::TERMINAL;
+        fds::limit().saturating_sub(held) < fds::NEAR
+    }
+
     async fn stop_creating(&self, still: impl FnOnce() -> bool) -> bool {
         let _g = self.create_lock.lock().await;
         if !still() {
@@ -443,7 +455,22 @@ async fn run(
     env: Arc<env::Policy>,
 ) {
     listener.set_nonblocking(true).expect("nonblocking listener");
-    let listener = tokio::net::UnixListener::from_std(listener).expect("tokio listener");
+    // SAFETY: the registration owns the listener, so its descriptor is open for as long as it is
+    // registered.
+    let listener = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.expect("tokio listener");
+    let mut spare = fds::Spare::new();
+    // What this brain holds of its own, now that its terminals are restored and settled and no
+    // one is connected: everything open but theirs. (Where descriptors can't be listed, a guess
+    // on the generous side.)
+    let fd_base = match fds::open_now() {
+        Some(open) => open.saturating_sub(reg.len() as u64 * fds::TERMINAL),
+        None => 32,
+    };
+    crate::log(&format!(
+        "open files: {fd_base} of this brain's own beside {} terminal(s), limit {}",
+        reg.len(),
+        fds::limit()
+    ));
     let (accepting, mut accepting_rx) = watch::channel(true);
     let srv = Arc::new(Server {
         reg,
@@ -460,6 +487,7 @@ async fn run(
         passive: AtomicUsize::new(0),
         env,
         leaving: AtomicBool::new(false),
+        fd_base,
     });
 
     // The status tick: rate samples always; with followers, one document per tick to each one due.
@@ -558,30 +586,77 @@ async fn run(
         });
     }
 
+    let (mut refused, mut said) = (0u64, None);
     loop {
         if !*accepting_rx.borrow_and_update() {
             // An upgrade's cut: new connections wait in the backlog for the next brain.
             let _ = accepting_rx.changed().await;
             continue;
         }
-        tokio::select! {
-            r = listener.accept() => match r {
-                Ok((stream, _)) => {
-                    let srv = srv.clone();
-                    srv.conns.fetch_add(1, SeqCst);
-                    tokio::spawn(async move {
-                        conn_task(&srv, stream).await;
-                        srv.conns.fetch_sub(1, SeqCst);
-                    });
-                }
+        let mut ready = tokio::select! {
+            r = listener.readable() => match r {
+                Ok(ready) => ready,
                 Err(e) => {
-                    crate::log(&format!("accept: {e}"));
+                    crate::log(&format!("the listening socket: {e}"));
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 }
             },
-            _ = accepting_rx.changed() => {}
+            _ = accepting_rx.changed() => continue,
+        };
+        // Near the limit a `create` in flight could take the descriptor a refusal gives up for a
+        // moment (the PTY the holder hands back lands whenever it lands): it finishes first.
+        let no_create = if srv.near_limit() { Some(srv.create_lock.lock().await) } else { None };
+        let accepted = ready.try_io(|l| spare.accept(l.get_ref(), || no_descriptors(&srv)));
+        drop(no_create);
+        match accepted {
+            // Nothing waits after all.
+            Err(_) => {}
+            Ok(Ok(fds::Accepted::Conn(stream))) => {
+                let stream = stream.set_nonblocking(true).and_then(|()| UnixStream::from_std(stream));
+                match stream {
+                    Ok(stream) => {
+                        let srv = srv.clone();
+                        srv.conns.fetch_add(1, SeqCst);
+                        tokio::spawn(async move {
+                            conn_task(&srv, stream).await;
+                            srv.conns.fetch_sub(1, SeqCst);
+                        });
+                    }
+                    Err(e) => crate::log(&format!("a new connection: {e}")),
+                }
+            }
+            Ok(Ok(fds::Accepted::Refused)) => {
+                refused += 1;
+                // Said once a second at most: a client that retries is not a log line each time.
+                if said.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+                    let message = format!(
+                        "refused {refused} connection(s) so far: no descriptor for another (open files: limit {})",
+                        fds::limit()
+                    );
+                    crate::log(&message);
+                    srv.hub.errors.record(code::NO_DESCRIPTORS, None, message);
+                    said = Some(Instant::now());
+                }
+            }
+            Ok(Err(e)) => {
+                crate::log(&format!("accept: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
+}
+
+/// The `ERROR` a connection gets when the brain has no descriptor for it (protocol 1.6).
+fn no_descriptors(srv: &Server) -> Vec<u8> {
+    let message = format!(
+        "this daemon has no descriptor for another connection: its open-file limit is {} ({} connection(s), {} \
+         terminal(s)); one that closes frees one",
+        fds::limit(),
+        srv.conns.load(SeqCst),
+        srv.reg.len()
+    );
+    frame::encode_json(ty::ERROR, 0, &WireError::new(code::NO_DESCRIPTORS, message))
 }
 
 struct Conn {

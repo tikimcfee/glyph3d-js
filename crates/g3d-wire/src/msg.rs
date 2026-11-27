@@ -110,6 +110,9 @@ pub mod code {
     /// (1.6) The namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its
     /// terminals are ended and nothing will listen at its socket. Not a restart: don't reconnect.
     pub const EXITING: &str = "exiting";
+    /// (1.6) The daemon is at its open-file limit and has no descriptor for this connection. Its
+    /// terminals run on; a connection or a terminal that closes frees one.
+    pub const NO_DESCRIPTORS: &str = "no_descriptors";
     // `error` events only.
     /// The terminal failed inside termd; `exit` and `closed` follow.
     pub const PANIC: &str = "panic";

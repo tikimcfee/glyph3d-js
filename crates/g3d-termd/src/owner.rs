@@ -515,7 +515,10 @@ fn start_owner(
         hang_up(reg, handle);
         WireError::new(code::SPAWN_FAILED, format!("{what}: {e}; its program was hung up"))
     };
-    let wake = Wake::new();
+    let wake = {
+        let _allocating = crate::fds::allocating();
+        Wake::new()
+    };
     #[cfg(feature = "test-hooks")]
     let wake =
         if reg.cfg.test_hooks && id == TEST_NO_OWNER_ID { Err(std::io::Error::other("test hook")) } else { wake };

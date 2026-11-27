@@ -961,7 +961,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   program left (the hold link's own reader in a full table: `g3d-hold`'s `link::tests`, in a child
   process; the same module fuzzes the reader with seeded streams of lying headers and noise: an
   error or a message, never a panic), a holder past half a lowered open-file limit (thirty
-  terminals, two saved screens each) handing them all to the brain after a SIGKILLed one, a
+  terminals, two saved screens each) handing them all to the brain after a SIGKILLed one, a brain
+  at its limit answering a hundred connections `ERROR` `no_descriptors` (none dropped, none left
+  waiting) and four thousand more while six terminals save a screen every 5 ms, a
   namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
   follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
   the `ERROR`'s message), `stop` telling them as its reply goes out (the best of three runs under

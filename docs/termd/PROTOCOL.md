@@ -20,8 +20,9 @@ pointer events (`mouse` and the feature of the same name). What is marked **(1.5
 a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_stream`), process
 trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
 marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
-why (`daemon.exit_reason`). The daemon on branch `termd` speaks all of 1.6 and announces `proto`
-`[1, 6]`.
+why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
+`no_descriptors`). The daemon on branch `termd` speaks all of 1.6 and
+announces `proto` `[1, 6]`.
 
 ## At a glance
 
@@ -914,7 +915,8 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
-the request and event codes above (`spawn_failed`, `input_full`, `panic`) plus `lagged` (a lossy
+the request, event and connection codes above (`spawn_failed`, `input_full`, `panic`,
+and `no_descriptors` with how many connections were refused) plus `lagged` (a lossy
 subscriber fell behind and was resynced), `restore` (a terminal that could not come back),
 `upgrade_failed`, `brain_crash`, `brain_watchdog` and `brain_failed` (why this brain started, and
 that no brain ran for a while before it), (1.5) `killed` (a close whose processes outlived
@@ -1129,7 +1131,9 @@ the socket does not. A client that wants to ride a restart:
    namespace and every terminal in it are gone; so is `ECONNRESET` on a connection that raced in
    just as the namespace left (its socket is removed first, so this window is milliseconds). (1.6)
    A connection that ended with `ERROR` `exiting` needs no `connect` to learn it: the namespace
-   left on purpose ([below](#a-namespace-that-leaves-16)). `ERROR` `brain_failed` means the holder is alive
+   left on purpose ([below](#a-namespace-that-leaves-16)). (1.6) `ERROR` `no_descriptors` is
+   not a restart either: the daemon is serving, at its open-file limit, and could not take one
+   more connection; the terminals are where they were. `ERROR` `brain_failed` means the holder is alive
    (so are the programs, frozen once they fill their output buffers) but no brain is running; its
    `message` says why. It may arrive before your `HELLO` is read ([Handshake](#handshake)): read
    it even if writing `HELLO` failed, and don't count it as a dropped connection. Retry slowly
@@ -1197,6 +1201,7 @@ the connection:
 | `restart` | (1.1) the daemon's engine is being replaced on purpose; reconnect now ([Restarts](#restarts-11)) |
 | `brain_failed` | (1.1) the holder answered because no brain is running; `message` says why and where the log is |
 | `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit; `message` names which, as `daemon.exit_reason` does): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `no_descriptors` | (1.6) the daemon is at its open-file limit and has no descriptor for this connection. It is sent at once, before `HELLO` is read (like `brain_failed`: read it even if writing `HELLO` failed), and nothing else changed: the daemon's terminals and its other connections go on. `message` has the limit and what holds it (connections, terminals). Try again later, with backoff: a connection or a terminal that closes frees one |
 
 Request-level failures are `REPLY` errors and the connection stays.
 
@@ -1386,9 +1391,13 @@ writes, and send keystrokes as `INPUT`.
 - **1.6**: a namespace that leaves on purpose tells every connection: `ERROR` `exiting` to each
   that doesn't follow the status document (a follower already had `daemon.exiting`), and both say
   why: `daemon.exit_reason` (`"stop"`, `"sigterm"`, `"idle"`) in the follower's last document, the
-  same word in the `ERROR`'s message. Additive: a 1.5 client reads an `ERROR` whose code it doesn't
-  know and a closed connection, where it read a closed connection before, and ignores the new
-  field.
+  same word in the `ERROR`'s message. A daemon at its open-file limit says so: `ERROR`
+  `no_descriptors` to a connection it has no descriptor for (it was dropped unanswered or left
+  waiting, by system). `create` answers `busy` in a namespace that is
+  leaving. The status document's `saved_seq` is what the daemon's holder has confirmed it keeps,
+  with the error `unsaved` when it could not. Additive: a 1.5 client reads an `ERROR` whose code
+  it doesn't know and a closed connection, where it read a closed connection before, and ignores
+  the new field; the new request codes are errors where there were other errors.
 - **1.5**: a paste of any size: `paste`'s `more`, the feature `paste_stream`; a `paste` waits for
   room in the program's input buffer instead of failing `input_full`, and its reply waits with it.
   Process trees: `kill` ends a terminal's whole tree by the close rule (`SIGHUP`, then `SIGTERM`,

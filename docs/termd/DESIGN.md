@@ -1210,11 +1210,21 @@ fail there, which ended whichever process was reading:
   terminals with two saved screens each under a hard limit of 176 did it at the first brain
   restart (`holder panicked … dup: Too many open files`, every shell gone); the same thirty now
   come back, each from its newest screen.
-- **A new connection.** `accept` fails (`accept: Too many open files` in the log, retried every
-  100 ms). macOS drops such a connection, so its client reads end of file at once (measured: 51 µs
-  after its `HELLO`); Linux's `accept` leaves it in the backlog until a descriptor frees (its
-  documented behaviour; not run here). Either way the client gets no `ERROR` saying why: one would
-  take a descriptor to send.
+- **A new connection.** It is told: `ERROR` `no_descriptors`, with the limit and what holds it,
+  then the close. The brain keeps one descriptor spare (`fds::Spare`), and its slot is where
+  such a connection lands for the length of the refusal. Before, `accept` simply failed, and
+  the client got no word: macOS drops a connection whose `accept` fails (measured: the client
+  read end of file 51 µs after its `HELLO`, and the connection was no longer in the backlog),
+  and Linux leaves it waiting for a descriptor. Because of what macOS does, `accept` is never
+  called without a free descriptor in hand: a probe (a second copy of the spare) says whether
+  one is free beside the spare, and if not the spare is given up for two system calls. Nothing
+  of the brain's own may take it in between: a saved screen's blob and an owner's wake are
+  allocated under a lock the refusal holds alone (`fds::allocating`), and near the limit a
+  `create` in flight finishes first. That was measured, not assumed: with eight terminals saving
+  a screen every 5 ms at the limit, 7 to 9 of 4,000 connections were dropped unanswered until
+  the lock; then none. What is left is code that is not ours opening a file in that moment (a
+  library, the log's rotation). Refusals are logged once a second at most, with their count,
+  and the count is in the status document's errors.
 
 ### Process trees
 
