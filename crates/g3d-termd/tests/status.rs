@@ -139,8 +139,19 @@ fn the_status_document_has_its_documented_shape() {
 
 #[test]
 fn status_follow_pushes_on_change_no_sooner_than_its_interval_and_keeps_alive() {
-    let d =
-        Daemon::start_with(&["--idle-exit", "0", "--status-keepalive-ms", "1500", "--status-rate-window-ms", "1000"]);
+    // A save is a change too (`saved_seq`), and the flood's last one comes up to a snapshot
+    // interval after its output ends. At 200 ms that is well before its rate crosses zero (a
+    // second later): at the default 2 s it could land after, in the quiet this test then expects.
+    let d = Daemon::start_with(&[
+        "--idle-exit",
+        "0",
+        "--status-keepalive-ms",
+        "1500",
+        "--status-rate-window-ms",
+        "1000",
+        "--snapshot-interval-ms",
+        "200",
+    ]);
     let mut c = d.client();
     create(&mut c, "quiet", &["sh", "-c", "exec sleep 100"], 80, 24);
     let mut f = d.client();
