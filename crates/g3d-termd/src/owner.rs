@@ -1642,16 +1642,25 @@ impl Owner {
                     c.history_rows.unwrap_or(0),
                     c.unwrap.unwrap_or(false),
                 );
-                if text.len() + 256 > g3d_wire::frame::DEFAULT_MAX_FRAME {
+                // The reply is measured as it goes on the wire, as JSON: `max_frame` bounds the
+                // payload, and the text grows in it (an ESC is six bytes, a quote two), so a
+                // styled capture under the limit as text can be over it as a frame, which a
+                // client must refuse by closing the connection.
+                let reply = ReplyOk { req, ok: true, body: &CaptureReply { text, rows } };
+                let (len, max) = (frame::json_len(&reply), frame::DEFAULT_MAX_FRAME);
+                if len > max {
                     reply_err(
                         out,
                         req,
                         code::TOO_LARGE,
-                        format!("{} B of text is over max_frame; ask for fewer rows", text.len()),
+                        format!(
+                            "{rows} rows are {len} B as a reply ({} B of text), over max_frame ({max} B); ask for fewer rows",
+                            reply.body.text.len()
+                        ),
                     );
                     return false;
                 }
-                reply_ok(out, req, &CaptureReply { text, rows });
+                out.frame(frame::encode_json(ty::REPLY, 0, &reply));
                 true
             }
             TermOp::Input(bytes) => {

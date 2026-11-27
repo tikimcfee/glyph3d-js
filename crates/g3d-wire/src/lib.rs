@@ -335,6 +335,22 @@ mod tests {
         assert!(matches!(d.next_frame(), Err(FrameError::TooLarge { len: 17, max: 16 })));
     }
 
+    /// `json_len` is the payload `encode_json` writes, for every character JSON escapes: what a
+    /// sender compares with `max_frame`. The text's own length is not that size.
+    #[test]
+    fn json_len_is_the_payload_a_reply_takes() {
+        let mut text: String = (0u8..0x80).map(char::from).collect();
+        text.push_str("é漢🙂\u{80}\u{2028}");
+        for text in [String::new(), "plain".into(), text, "\x1b[1mA\x1b[0mB".repeat(1000), "\"\\".repeat(1000)] {
+            let reply = ReplyOk { req: 10, ok: true, body: &CaptureReply { text: text.clone(), rows: 124 } };
+            let frame = encode_json(ty::REPLY, 0, &reply);
+            assert_eq!(json_len(&reply), frame.len() - HEADER_LEN, "{text:?}");
+        }
+        // An ESC is six bytes as JSON, a quote two: a styled capture is far larger than its text.
+        let styled = CaptureReply { text: "\x1b".repeat(1000), rows: 1 };
+        assert_eq!(json_len(&styled), 6 * 1000 + json_len(&CaptureReply { text: String::new(), rows: 1 }));
+    }
+
     #[test]
     fn decoder_handles_many_frames_in_one_read() {
         let mut bytes = Vec::new();

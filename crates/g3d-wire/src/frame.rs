@@ -75,6 +75,25 @@ pub fn encode_json<T: serde::Serialize>(ty: u8, stream: u32, value: &T) -> Vec<u
     encode(ty, stream, &json)
 }
 
+/// The size of `value` as a control frame's payload: its JSON, counted without building it. This
+/// is what `max_frame` bounds, and it is not the size of the text inside: JSON writes a control
+/// character as six bytes (`\u001b`) and a quote or a backslash as two.
+pub fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, value).expect("protocol types serialize");
+    n.0
+}
+
 /// Accumulates bytes from a stream socket and yields whole frames. Partial reads are normal.
 #[derive(Debug)]
 pub struct FrameDecoder {

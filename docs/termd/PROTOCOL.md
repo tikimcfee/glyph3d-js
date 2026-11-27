@@ -538,8 +538,10 @@ Feature `capture`. Returns the screen as text without subscribing.
 
 `format` is `"plain"` (text only, trailing spaces trimmed) or `"vt"` (text with SGR
 styles). `unwrap: true` joins rows the terminal soft-wrapped. Reply:
-`{"req": 10, "ok": true, "text": "...", "rows": 124}`. The text is limited by
-`max_frame`; ask for fewer rows if you get `too_large`.
+`{"req": 10, "ok": true, "text": "...", "rows": 124}`. The reply is limited by
+`max_frame` as it is sent: the text as JSON, where an ESC of `"vt"`'s styles is six bytes
+and a quote or backslash two, so the limit comes sooner than the text's own size. Ask for
+fewer rows if you get `too_large`; the connection stays.
 
 ### `key` (1.2)
 

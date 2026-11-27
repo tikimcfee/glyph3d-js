@@ -1177,3 +1177,62 @@ fn resize_pulling_scrollback_onto_screen_repaints_zero_scrollback_viewer() {
     );
     assert_eq!(got_lines, want_lines, "zero-scrollback viewer diverged after resize");
 }
+
+/// A `capture` reply fits `max_frame` as it goes on the wire, or the request is refused
+/// (`too_large`) and the connection stays. The text travels as JSON, where each ESC of a styled
+/// capture is six bytes: a capture under the limit as text can be over it as a frame, and a
+/// client that gets such a frame must close the connection, every subscription with it.
+#[test]
+fn a_capture_too_large_as_json_is_refused_and_the_connection_stays() {
+    const LINES: u32 = 19_000;
+    let d = Daemon::start();
+    let mut c = d.client();
+    // Every other cell bold, so the styled text is mostly escapes: 100 columns a line.
+    let script = format!(
+        r#"l=$(printf '\033[1mA\033[0mB%.0s' $(seq 50)); yes "$l" | head -n {LINES}; printf DONE; exec sleep 100"#
+    );
+    let _: CreateReply = c
+        .request(Op::Create(Create {
+            id: "big".into(),
+            argv: Some(vec!["sh".into(), "-c".into(), script]),
+            cols: 100,
+            rows: 24,
+            scrollback_bytes: Some(48 << 20),
+            ..Default::default()
+        }))
+        .unwrap();
+    let capture = |c: &mut Client, format, history_rows| {
+        c.request::<CaptureReply>(Op::Capture(Capture {
+            id: "big".into(),
+            format: Some(format),
+            history_rows: Some(history_rows),
+            unwrap: None,
+        }))
+    };
+    let until = Instant::now() + Duration::from_secs(120);
+    while !capture(&mut c, CaptureFormat::Plain, 0).unwrap().text.contains("DONE") {
+        assert!(Instant::now() < until, "the program never finished printing");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // What a row costs as text and as JSON, from a capture that fits.
+    let max = c.welcome.max_frame as usize;
+    let sample = capture(&mut c, CaptureFormat::Vt, 1000 - 24).unwrap();
+    assert_eq!(sample.rows, 1000);
+    let (text_row, json_row) = (sample.text.len() / 1000, frame::json_len(&sample) / 1000);
+    assert!(json_row > text_row * 3 / 2, "a styled row grows as JSON: {text_row} B of text, {json_row} B as JSON");
+
+    // Enough rows that the reply is over max_frame while its text is well under it.
+    let over = (max / json_row + 500) as u32;
+    assert!(over < LINES - 24, "the terminal holds {LINES} lines; the test needs {over}");
+    assert!((over as usize + 24) * (text_row + 1) < max - (1 << 20), "the text itself must be under max_frame");
+    let err = capture(&mut c, CaptureFormat::Vt, over).expect_err("a reply over max_frame was sent");
+    assert_eq!(err.code(), Some(code::TOO_LARGE), "{err}");
+    // The connection is still the client's, and a capture that fits arrives whole.
+    let _: Empty = c.request(Op::Ping).unwrap();
+    let under = (max / json_row - 500) as u32;
+    let fits = capture(&mut c, CaptureFormat::Vt, under).unwrap();
+    assert_eq!(fits.rows, u64::from(under) + 24);
+    assert!(frame::json_len(&fits) <= max - 64, "{} B", frame::json_len(&fits));
+    assert!(frame::json_len(&fits) > max * 9 / 10, "the capture that fits is near the limit");
+}
