@@ -1143,14 +1143,7 @@ impl Holder {
                     libc::_exit(127);
                 }
                 libc::fcntl(child_fd, libc::F_SETFD, 0);
-                for sig in 1..32 {
-                    if sig != libc::SIGKILL && sig != libc::SIGSTOP {
-                        libc::signal(sig, libc::SIG_DFL);
-                    }
-                }
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+                spawn::reset_signals_and_mask();
                 let mut rl: libc::rlimit = std::mem::zeroed();
                 if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
                     rl.rlim_cur = nofile;
@@ -1782,14 +1775,7 @@ impl Holder {
                 for &fd in &keep {
                     libc::fcntl(fd, libc::F_SETFD, 0);
                 }
-                for sig in 1..32 {
-                    if sig != libc::SIGKILL && sig != libc::SIGSTOP {
-                        libc::signal(sig, libc::SIG_DFL);
-                    }
-                }
-                let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+                spawn::reset_signals_and_mask();
                 let mut rl: libc::rlimit = std::mem::zeroed();
                 if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
                     rl.rlim_cur = nofile;

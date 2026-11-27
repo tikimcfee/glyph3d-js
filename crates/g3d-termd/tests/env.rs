@@ -70,11 +70,19 @@ fn odd_daemon_with(args: &[&str], extra: &'static [(&'static str, &'static str)]
     Daemon::start_cmd(args, move |cmd, _| {
         use std::os::unix::process::CommandExt;
         cmd.env_clear().envs(ODD.iter().copied()).envs(extra.iter().copied());
-        // SAFETY: plain calls between fork and exec. The starter ignores SIGINT (as a shell's
-        // background job does) and has a low soft fd limit; neither may reach a terminal.
+        // SAFETY: plain calls between fork and exec. The starter ignores SIGINT/SIGQUIT/SIGTSTP/
+        // SIGHUP/SIGPIPE, blocks SIGALRM/SIGUSR1, and has a low soft fd limit; none may reach a
+        // terminal's program.
         unsafe {
             cmd.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_IGN);
+                for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTSTP, libc::SIGHUP, libc::SIGPIPE] {
+                    libc::signal(sig, libc::SIG_IGN);
+                }
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut mask);
+                libc::sigaddset(&mut mask, libc::SIGALRM);
+                libc::sigaddset(&mut mask, libc::SIGUSR1);
+                libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
                 let mut rl: libc::rlimit = std::mem::zeroed();
                 libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl);
                 rl.rlim_cur = 1000.min(rl.rlim_max);
@@ -125,11 +133,12 @@ fn probe() {
     }
     // SAFETY: queries only, into structs we own.
     let (blocked, ignored, nofile) = unsafe {
+        let nsig = g3d_hold::spawn::NSIG_LIMIT;
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set);
-        let blocked: Vec<i32> = (1..32).filter(|&s| libc::sigismember(&set, s) == 1).collect();
-        // Not SIGPIPE: Rust's runtime ignores it itself before main.
-        let ignored: Vec<i32> = (1..32)
+        let blocked: Vec<i32> = (1..nsig).filter(|&s| libc::sigismember(&set, s) == 1).collect();
+        // Not SIGPIPE here (checked via non-Rust /bin/sh below): Rust's runtime ignores it before main.
+        let ignored: Vec<i32> = (1..nsig)
             .filter(|&s| s != libc::SIGPIPE && s != libc::SIGKILL && s != libc::SIGSTOP)
             .filter(|&s| {
                 let mut sa: libc::sigaction = std::mem::zeroed();
@@ -260,9 +269,17 @@ fn a_terminal_from_an_odd_starter_gets_the_policy_environment() {
     assert_eq!(r.cwd, home);
     assert_eq!(get("PWD"), Some(home.as_str()));
     assert_eq!(cwd(r.pid).to_str(), Some(home.as_str()));
-    // The starter's ignored SIGINT and the holder's raised fd limit stay out, and no signal is
-    // blocked: the program's own report.
+    // The starter's ignored signals, blocked mask, and the holder's raised fd limit stay out:
+    // the program's own report, plus a non-Rust pipeline proving SIGPIPE is SIG_DFL.
     assert_eq!(probe_report(&mut c, "e1"), "PROBE blocked=[] ignored=[] nofile=1000 END");
+    create_with(&mut c, "pipe", |cr| {
+        cr.argv = Some(["/bin/sh", "-c", "yes | head -c 64 >/dev/null; printf 'SIGPIPE_OK<%d>\\n' $?; exec sleep 60"].map(String::from).to_vec());
+    })
+    .unwrap();
+    let psub = subscribe(&mut c, "pipe", Role::Watch, None);
+    let mut pseen = Seen::default();
+    read_until(&mut c, &mut pseen, 10, |s| contains(&s.bytes, b"SIGPIPE_OK<0>"));
+    let _: Empty = c.request(Op::Unsubscribe(HandleOnly { handle: psub.handle })).unwrap();
     // A bare name resolves in the program's own PATH (made last: the locale warning above names
     // the latest terminal).
     let s = create_with(&mut c, "s", |cr| cr.argv = Some(vec!["sleep".into(), "60".into()])).unwrap();
