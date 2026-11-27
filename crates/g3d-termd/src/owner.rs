@@ -57,6 +57,11 @@ pub const TEST_PANIC_INPUT: &[u8] = b"\x00g3d-termd-test-panic\x00";
 /// With test hooks on, an `INPUT` of these bytes stops the brain's heartbeat (the watchdog test).
 #[cfg(feature = "test-hooks")]
 pub const TEST_WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
+/// With test hooks on, a terminal of this id gets no owner thread, as when the brain can't make
+/// one (no descriptor for its wake, no thread): its `create` fails after the holder has started
+/// its program.
+#[cfg(feature = "test-hooks")]
+pub const TEST_NO_OWNER_ID: &str = "g3d-termd-test-no-owner";
 /// With test hooks on, a resize to this size fails as one the emulator could not allocate
 /// would (libghostty refuses no size a request can ask for but by running out of memory).
 #[cfg(feature = "test-hooks")]
@@ -442,8 +447,7 @@ pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResu
             Ok(m) => m,
             Err(e) => {
                 crate::log(&format!("terminal {id}: the holder's record is unreadable ({e}); hanging it up"));
-                reg.hold.send(&json!({"m": "kill", "handle": h.handle, "signal": libc::SIGHUP}), &[]);
-                reg.hold.send(&json!({"m": "release", "handle": h.handle}), &[]);
+                hang_up(reg, h.handle);
                 continue;
             }
         };
@@ -483,7 +487,19 @@ fn start_owner(
     init: Init,
     wait_go: bool,
 ) -> Result<(Arc<TermRef>, Started), WireError> {
-    let wake = Arc::new(Wake::new().map_err(|e| WireError::new(code::SPAWN_FAILED, format!("wake fd: {e}")))?);
+    // From here the holder holds the terminal's program: a failure to give it an owner thread ends
+    // it (`hang_up`), as an owner thread that can't start ends its own.
+    let (id, handle) = (held.id.clone(), held.handle);
+    let no_owner = |what: &str, e: &dyn std::fmt::Display| {
+        crate::log(&format!("terminal {id}: {what}: {e}; hanging up its program"));
+        hang_up(reg, handle);
+        WireError::new(code::SPAWN_FAILED, format!("{what}: {e}; its program was hung up"))
+    };
+    let wake = Wake::new();
+    #[cfg(feature = "test-hooks")]
+    let wake =
+        if reg.cfg.test_hooks && id == TEST_NO_OWNER_ID { Err(std::io::Error::other("test hook")) } else { wake };
+    let wake = Arc::new(wake.map_err(|e| no_owner("wake fd", &e))?);
     let (tx, rx) = mpsc::channel();
     let tref = Arc::new(TermRef {
         id: held.id.clone(),
@@ -518,9 +534,17 @@ fn start_owner(
         .spawn(move || owner_thread(reg2, tref2, rx, wake, held, meta, init, wait_go, started_tx));
     if let Err(e) = spawned {
         reg.remove(&tref);
-        return Err(WireError::new(code::SPAWN_FAILED, format!("owner thread: {e}")));
+        return Err(no_owner("owner thread", &e));
     }
     Ok((tref, started_rx))
+}
+
+/// Ends a terminal this brain can't serve: its program is hung up and the holder's hold on it
+/// released. Left held with no owner thread it would run on in no list, and come back as a
+/// terminal nobody created at the next brain's start.
+fn hang_up(reg: &Registry, handle: u32) {
+    reg.hold.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
+    reg.hold.send(&json!({"m": "release", "handle": handle}), &[]);
 }
 
 /// What libghostty's effect callbacks leave for the owner thread to act on after a write.
@@ -772,15 +796,13 @@ fn owner_thread(
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
             crate::log(&format!("terminal {}: {e}; hanging up its program", tref.id));
-            reg.hold.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
-            reg.hold.send(&json!({"m": "release", "handle": handle}), &[]);
+            hang_up(&reg, handle);
             reg.remove(&tref);
             let _ = started.send(Err(e));
             return;
         }
         Err(_) => {
-            reg.hold.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
-            reg.hold.send(&json!({"m": "release", "handle": handle}), &[]);
+            hang_up(&reg, handle);
             reg.remove(&tref);
             let _ = started.send(Err(WireError::new(code::SPAWN_FAILED, "panic while starting the terminal")));
             return;

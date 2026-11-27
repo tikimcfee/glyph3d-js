@@ -31,7 +31,8 @@ What exists on branch `termd`, and where it departs from the plan below:
   of one magic string panics that terminal's owner thread (the panic-boundary test), another stops
   the brain's heartbeat (the watchdog test); a resize to one magic size fails as a size the emulator
   could not make room for (the refused-resize test: libghostty refuses no size in range but by
-  running out of memory); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
+  running out of memory); a `create` of one magic id gets no owner thread, as when the brain has no
+  descriptor or thread left for one (the orphaned-create test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
   a brain reports (the cross-engine handoff test); `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
@@ -1088,6 +1089,11 @@ spawn, the holder (single-threaded, so `fork` is safe):
   failure reaches the holder through a close-on-exec pipe, and `create` fails with `spawn_failed`
   naming the errno;
 - replies to the brain with the pid and a dup of the master fd; it keeps its own copy;
+- holds the program from then on, so a `create` that fails in the brain after this point (no
+  descriptor for the owner thread's wake, no thread, an emulator that can't be set up) ends it:
+  the brain asks for a hangup and releases the terminal, and the client gets `spawn_failed`. A
+  program left held with no owner thread ran on in no list and came back as a terminal nobody
+  created at the next brain's start;
 - reaps on `SIGCHLD` (`waitpid(-1, WNOHANG)` in a loop) and reports `exited {id, code | signal}`.
   It keeps the fd and the status until the brain, having read the PTY to EOF, releases the
   terminal; a brain that restarts in between still gets both.

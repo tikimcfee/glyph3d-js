@@ -1373,3 +1373,49 @@ fn a_low_open_file_limit_at_start_does_not_cap_the_terminals() {
     }
     assert!(!log.contains("Too many open files"), "{log}");
 }
+
+/// A `create` that fails in the brain after the holder has started its program ends that
+/// program. Left held with no owner thread it ran on in no list, kept its PTY, and came back as
+/// a terminal nobody had created when the next brain started. A test hook's id stands in for a
+/// brain that can't make the owner thread (no descriptor for its wake, no thread to be had).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_create_that_fails_after_its_program_started_leaves_no_program() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    // The holder's children: its brain, and every terminal's program.
+    let children = |holder: u32| -> Vec<String> {
+        let out = std::process::Command::new("pgrep").args(["-P", &holder.to_string()]).output().expect("run pgrep");
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    };
+    let kept = create(&mut c, "kept", &["sleep", "100"], 80, 24);
+    assert_eq!(children(d.pid()).len(), 2, "the brain and one program");
+
+    let req = Op::Create(Create {
+        id: "g3d-termd-test-no-owner".into(),
+        argv: Some(vec!["sleep".into(), "100".into()]),
+        cols: 80,
+        rows: 24,
+        ..Default::default()
+    });
+    let err = c.request::<CreateReply>(req).expect_err("a terminal with no owner thread was created");
+    assert_eq!(err.code(), Some(code::SPAWN_FAILED), "{err}");
+    assert!(err.to_string().contains("its program was hung up"), "{err}");
+
+    // Its program is gone, the other terminal's is not, and only that one is a terminal.
+    let until = Instant::now() + Duration::from_secs(5);
+    while children(d.pid()).len() != 2 {
+        assert!(Instant::now() < until, "the failed create's program still runs: {:?}\n{}", children(d.pid()), d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(children(d.pid()).contains(&kept.pid.to_string()));
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
+    // And the brain that follows this one finds only that terminal to restore.
+    let instance = c.welcome.instance.clone().unwrap();
+    unsafe { libc::kill(d.brain_pid() as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
+    assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
+}
