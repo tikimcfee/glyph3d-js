@@ -932,8 +932,18 @@ fn taking_from_a_wedged_owner_frees_the_terminal() {
     let mut seen = Seen::default();
     read_until(&mut b, &mut seen, 10, |s| s.output.len() > 4 << 20);
     assert!(seen.gaps.is_empty(), "the taker owns with flow block: no gaps {:?}", seen.gaps);
-    let after = seq_now();
-    assert!(after > frozen + (4 << 20), "the program stayed frozen at {frozen} (now {after})");
+    // `list` says so too, once it has caught up: a terminal's listed seq is published a moment
+    // after a chunk has gone to its subscribers, so a `list` asked just as the taker's stream
+    // crossed the mark can read one chunk short of it (it did, once, on a busy machine).
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = seq_now();
+        if after > frozen + (4 << 20) {
+            break;
+        }
+        assert!(Instant::now() < until, "the program stayed frozen at {frozen} (now {after})");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let l2: ListReply = l.request(Op::List).unwrap();
     assert_eq!(l2.terminals[0].subscribers, SubscriberCounts { own: 1, attach: 1, watch: 0 });
 }
