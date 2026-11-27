@@ -482,7 +482,10 @@ The taker gets its `REPLY`, then the `size` event (every subscriber gets one).
 Only the owner. The daemon resizes its emulator (reflowing the primary screen) and the
 PTY (the program gets `SIGWINCH`) as one step at one point in the byte stream, then
 sends every subscriber of the terminal an `EVENT` `size` carrying that point's `seq`.
-Every byte from that `seq` on was produced at the new size. A resize to the current
+When a primary-screen resize grows `cols` or `rows` while the terminal holds scrollback,
+each `mode: "raw"` subscriber also receives a live `REPAINT` right after `size` at that
+same `seq`, so viewers without scrollback get the history rows pulled back onto the
+screen. Every byte from that `seq` on was produced at the new size. A resize to the current
 size does nothing and sends no event.
 
 The size belongs to the owner. A subscriber whose own window is a different size sees

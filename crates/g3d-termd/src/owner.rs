@@ -1427,7 +1427,8 @@ impl Owner {
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
-        if self.cols_rows() == (cols, rows) {
+        let (old_cols, old_rows) = self.cols_rows();
+        if (old_cols, old_rows) == (cols, rows) {
             return;
         }
         // Bytes the program wrote before the resize were written at the old size.
@@ -1435,6 +1436,8 @@ impl Owner {
             let mut buf = vec![0u8; READ_CHUNK];
             while self.read_once(&mut buf) == Some(true) {}
         }
+        let sb_before = self.term.scrollback_rows().unwrap_or(0);
+        let alt = self.modes.alt;
         let (_, _, cw, ch) = self.fx.size.get();
         if let Err(e) = self.term.resize(cols, rows, cw, ch) {
             crate::log(&format!("terminal {}: resize {cols}x{rows}: {e}", self.tref.id));
@@ -1450,8 +1453,14 @@ impl Owner {
             info.rows = rows;
         }
         self.event_all(false, &Event::Size { cols, rows, seq: self.seq });
+        // Growing width or height on the primary screen while scrollback is non-empty pulls
+        // history rows onto the active grid that a zero-scrollback (or late) raw viewer never
+        // held; follow `size` with a live repaint at the same `seq`.
+        let pulled_scrollback = !alt && sb_before > 0 && (cols > old_cols || rows > old_rows);
         for i in 0..self.subs.len() {
-            if self.subs[i].view.take().is_some() {
+            if self.subs[i].view.take().is_some()
+                || (pulled_scrollback && self.subs[i].mode == Mode::Raw)
+            {
                 self.push_live_repaint(i, 0);
             }
         }

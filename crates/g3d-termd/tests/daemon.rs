@@ -1091,3 +1091,89 @@ fn repaint_preserves_soft_wraps_and_reflows_identically() {
     b.resize(110, 12, 0, 0).unwrap();
     assert_eq!(plain(&a), plain(&b), "reflow after REPAINT diverged from live viewer");
 }
+
+/// T2: When a primary-screen resize grows width or height with non-empty daemon scrollback,
+/// `termd` pulls scrolled-off history rows back onto the active grid. A raw viewer with
+/// `scrollback = 0` cannot synthesize those rows on its own, so `termd` must follow `EVENT size`
+/// with a live `REPAINT` at that `seq`.
+#[test]
+fn resize_pulling_scrollback_onto_screen_repaints_zero_scrollback_viewer() {
+    let d = Daemon::start();
+    let mut c = d.client();
+    create(
+        &mut c,
+        "t",
+        &[
+            "sh",
+            "-c",
+            "stty -opost; i=0; while [ $i -lt 15 ]; do printf 'R%02d\\r\\n' $i; i=$((i+1)); done; printf READY; exec sleep 100",
+        ],
+        40,
+        6,
+    );
+    let s = c.request::<SubscribeReply>(sub_req("t", Mode::Raw, Role::Own, None, None)).unwrap();
+
+    // Drive a zero-scrollback viewer (matching the wall's viewer contract) in exact wire order.
+    let mut v = libghostty_vt::Terminal::new(40, 6).unwrap();
+    v.set_scrollback_max_bytes(Some(0)).unwrap();
+
+    let mut seen = Seen::default();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !contains(&seen.bytes, b"READY") {
+        assert!(Instant::now() < until, "timed out waiting for READY");
+        let f = c.next_frame().unwrap();
+        match f.ty {
+            ty::OUTPUT => {
+                let (_, bytes) = frame::parse_output(&f.payload).unwrap();
+                v.vt_write(bytes);
+            }
+            ty::REPAINT => {
+                let (_, vt) = frame::parse_repaint(&f.payload).unwrap();
+                v.vt_write(vt);
+            }
+            _ => {}
+        }
+        seen.take(&f);
+    }
+
+    let repaints_before = seen.repaints.len();
+    let _: Empty = c.request(Op::Resize(Resize { handle: s.handle, cols: 60, rows: 12 })).unwrap();
+
+    // Read until the post-resize repaint arrives (or time out briefly if missing).
+    let resize_deadline = Instant::now() + Duration::from_secs(2);
+    while seen.repaints.len() <= repaints_before && Instant::now() < resize_deadline {
+        c.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let Ok(f) = c.next_frame() else { break };
+        match f.ty {
+            ty::OUTPUT => {
+                let (_, bytes) = frame::parse_output(&f.payload).unwrap();
+                v.vt_write(bytes);
+            }
+            ty::REPAINT => {
+                let (head, vt) = frame::parse_repaint(&f.payload).unwrap();
+                v.resize(head.cols, head.rows, 0, 0).unwrap();
+                v.vt_write(vt);
+            }
+            ty::EVENT => {
+                if let Ok(Event::Size { cols, rows, .. }) = serde_json::from_slice::<Event>(&f.payload) {
+                    v.resize(cols, rows, 0, 0).unwrap();
+                }
+            }
+            _ => {}
+        }
+        seen.take(&f);
+    }
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+
+    let cap: CaptureReply =
+        c.request(Op::Capture(Capture { id: "t".into(), format: None, history_rows: None, unwrap: None })).unwrap();
+    let want_lines: Vec<&str> = cap.text.lines().map(str::trim_end).collect();
+    let got_text = plain(&v);
+    let got_lines: Vec<&str> = got_text.lines().map(str::trim_end).collect();
+    assert!(
+        seen.repaints.len() > repaints_before,
+        "expected a live REPAINT after primary-screen resize with scrollback; trace={:?}",
+        seen.trace
+    );
+    assert_eq!(got_lines, want_lines, "zero-scrollback viewer diverged after resize");
+}
