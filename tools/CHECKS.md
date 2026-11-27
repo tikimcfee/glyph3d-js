@@ -953,7 +953,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   and subscribe-as-own with nothing changed, `resize`'s frames ahead of its reply, a bell before
   the first subscriber not kept for it, a daemon started at a low open-file limit holding more
   terminals than that limit (the holder and the brain each logging the raise, a program keeping
-  the starter's limit), a `create` that fails after its program started leaving no program; the holder and
+  the starter's limit), a `create` that fails after its program started leaving no program, input
+  refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,
   the gap exactly the reported unseen bytes), `upgrade` under a flood (all 300000 lines in the
@@ -1004,8 +1005,7 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   quiet between keepalives, every interval while output flows, a rate crossing zero, one burst of
   output one change (not a window of them); a status-only follower doesn't hold an idle daemon and
   gets its `exiting` document, by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
-  crash and an upgrade counted in the next brain's document; input refused `input_full`, a `key`
-  in its reply and an `INPUT` by its event, never counted in `in_bps`);
+  crash and an upgrade counted in the next brain's document);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;
