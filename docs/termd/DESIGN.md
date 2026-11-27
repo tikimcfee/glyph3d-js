@@ -64,14 +64,15 @@ What exists on branch `termd`, and where it departs from the plan below:
   longer reaches the browser.
 - **Not done in S1**: the resize-at-a-live-prompt comparison against the browser's emulator
   (the "resize clearing prompt lines" risk below), and `g3d attach` under vim and Claude Code
-  by hand (the query-filter coverage risk) — both are for the operator to try. Hot upgrade,
-  packed cells and the Rust relay are later stages.
+  by hand (the query-filter coverage risk) — both are for the operator to try. Packed cells and
+  the Rust relay are later stages (hot upgrade was one, and is built: below).
 - **Designed after S1:** the holder/brain split is built ([below](#holder-and-brain-as-built-2026-11-12)),
   and so are the environment policy and the defaults audit's decisions
   ([below](#environment-and-defaults-as-built-2026-11-12)), and so is protocol 1.1's status stream
   with everything that renders it ([below](#status-as-built-2026-11-12)), and so are process trees
   and the holder's re-exec ([Process trees and the holder's re-exec as built](#process-trees-and-the-holders-re-exec-as-built-2026-11-14)).
-  Not built yet: the config file and `g3d config`.
+  Not built yet: the config file's settings (`termd.toml` exists and carries `[env]` only; every
+  other setting is a flag) and `g3d config`.
 - **macOS (darwin-arm64)** builds and passes every termd gate, process trees and the holder's
   re-exec included ([Linux and macOS](#linux-and-macos); MACOS.md has what macOS does differently
   and the measurements).
@@ -1659,6 +1660,77 @@ flood at once. S1's
 flood gate checks daemon RSS with a ceiling, so a regression of the spike's 44 GB kind
 fails a test, not the machine.
 
+## One connection, several terminals: no fairness between them
+
+A stated limit, not built around: **a connection's frames go out in the order they were queued,
+whichever terminal they belong to.** The flow limits are per subscription (lossy 4 MiB, a blocking
+owner's 1 MiB high mark); the writer is per connection, one queue (`out.rs`, `ConnOut`). So on a
+connection that subscribes to several terminals, a quiet terminal's next frame waits behind
+whatever the busy ones have queued ahead of it, and that is bounded only by their limits: about
+1 MiB for each blocked owner, up to 4 MiB for each lossy subscriber.
+
+The wait is the bytes queued for the connection over the pace the client reads at. Measured on
+the M2 (2026-11-27, macOS 27.2, load average about 5 from other work; one run):
+`tests/shared_socket.rs`, which is a measurement and runs only by name (`cargo test --features
+g3d-termd/test-hooks -p g3d-termd --test shared_socket -- --ignored --nocapture`). One connection
+owns N terminals running `yes` (flow `block`) and reads at a set pace; a marker typed into a quiet
+terminal (`cat`) is timed from its `INPUT` to the `OUTPUT` that echoes it, 12 markers a row.
+"Blocked" is how many floods termd had stopped reading, "queued" the bytes waiting for the
+connection.
+
+| floods | the connection reads (measured) | the quiet terminal is on | blocked | queued | wait: min | median | max |
+|---|---|---|---|---|---|---|---|
+| 0 | as fast as it can (0.0 MB/s) | the same connection | 0 | 0 KiB | 0.2 ms | 0.5 ms | 2.0 ms |
+| 1 | as fast as it can (46.1 MB/s) | the same connection | 0 | 1 KiB | 0.1 ms | 0.1 ms | 0.1 ms |
+| 2 | as fast as it can (49.5 MB/s) | the same connection | 0 | 2 KiB | 0.1 ms | 0.2 ms | 0.2 ms |
+| 4 | as fast as it can (43.1 MB/s) | the same connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 17.0 ms |
+| 8 | as fast as it can (34.4 MB/s) | the same connection | 0 | 3 KiB | 0.1 ms | 0.2 ms | 17.6 ms |
+| 8 | as fast as it can (38.2 MB/s) | its own connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 0.8 ms |
+| 0 | 32 MB/s (0.0) | the same connection | 0 | 0 KiB | 0.1 ms | 0.2 ms | 0.2 ms |
+| 1 | 32 MB/s (26.6) | the same connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 23.7 ms |
+| 2 | 32 MB/s (32.0) | the same connection | 2 | 1526 KiB | 19.2 ms | 41.4 ms | 63.2 ms |
+| 4 | 32 MB/s (32.0) | the same connection | 3 | 3299 KiB | 93.0 ms | 104.6 ms | 111.5 ms |
+| 8 | 32 MB/s (31.3) | the same connection | 6 | 6851 KiB | 118.8 ms | 218.5 ms | 252.8 ms |
+| 8 | 32 MB/s (32.0) | its own connection | 7 | 7264 KiB | 0.2 ms | 0.2 ms | 0.3 ms |
+| 0 | 8 MB/s (0.0) | the same connection | 0 | 0 KiB | 0.1 ms | 0.2 ms | 0.4 ms |
+| 1 | 8 MB/s (8.0) | the same connection | 1 | 763 KiB | 0.5 ms | 70.5 ms | 106.1 ms |
+| 2 | 8 MB/s (8.0) | the same connection | 2 | 1527 KiB | 139.9 ms | 192.8 ms | 215.9 ms |
+| 4 | 8 MB/s (8.0) | the same connection | 4 | 3326 KiB | 262.9 ms | 419.7 ms | 463.9 ms |
+| 8 | 8 MB/s (8.0) | the same connection | 8 | 6792 KiB | 785.6 ms | 853.3 ms | 905.5 ms |
+| 8 | 8 MB/s (8.0) | its own connection | 8 | 6929 KiB | 0.1 ms | 0.2 ms | 1.7 ms |
+
+What the rows say:
+
+- The arithmetic holds: 8 floods read at 32 MB/s had 6851 KiB queued, and 6851 KiB ÷ 32 MB/s is
+  219 ms against 218.5 measured. A flood that is held back keeps about 0.85 MiB queued (its high
+  mark is 1 MiB, `--block-high`), so the wait grows by that much per flood, over the pace.
+- A connection that reads faster than its floods produce (34 to 50 MB/s here) blocks none of them
+  and a keystroke's echo waits 0.2 ms. The wait appears when the client is the slow side, which
+  a client that parses and draws what it reads is, at some pace.
+- A quiet terminal on its own connection waits 0.2 ms whatever the floods do. That is the way
+  out today, and PROTOCOL.md's "Flow control" says so: one connection per terminal (the relay's
+  adapters do; `g3d attach` and `watch` have one terminal each), or `flow: "lossy"`, which trades
+  the wait for dropped output and a repaint.
+
+Who meets it: a client that puts many terminals on one socket and can fall behind their sum, a
+native viewer drawing a wall of them from one connection being the one in sight. No client in
+this repository does.
+
+**What a fair writer would be** (a design to discuss; nothing of it is built): a queue per
+subscription inside `ConnOut` and a writer that takes from them in turn, a bounded number of bytes
+each (deficit round robin; a quantum near the 64 KiB read chunk), connection-level frames first.
+A quiet terminal's frame would then wait for one quantum per busy terminal (by arithmetic, not
+measurement: 8 floods at 8 MB/s, 8 × 64 KiB ÷ 8 MB/s, about 64 ms where 853 was measured), and
+for nothing when its own queue is the only one that moved. What
+it has to keep: each terminal's frames in their order, and the orders the protocol promises
+between a stream and stream 0 (a `resize`'s `size` event and repaint before its `REPLY`, a
+subscribe's `REPLY` before its `REPAINT`, `exit` and `closed` before a namespace's `ERROR`
+`exiting`), which today fall out of one queue and would have to be carried on purpose: a reply
+that belongs to a terminal riding that terminal's queue. And what it can't change: one socket is
+one byte stream, so a frame once started is finished before another begins (a 16 MiB repaint
+holds the socket for its length), and the kernel's socket buffer is first in, first out below
+anything termd orders.
+
 ## Engine configuration (per terminal)
 
 - `set_default_fg_color` / `bg` / `cursor` from `create.colors`, else daemon defaults
@@ -1681,7 +1753,8 @@ too, as Ghostty does) at start, flags override the file, and the brain re-reads 
 start, so `g3d upgrade` applies changes without ending a shell (phux applies `[defaults]` the same
 way). The holder's own settings (`[holder]`) are read once when it starts. `g3d config` prints every
 setting with its value, its default and where the value came from. Settings that apply per
-terminal are fixed when the terminal is created. Until the file exists (not built yet), every
+terminal are fixed when the terminal is created. Until the file carries settings (not built yet:
+it has `[env]` alone), every
 setting is a `g3d-termd` flag, named below, which the holder passes to each brain; what is built is
 in [Environment and defaults as built](#environment-and-defaults-as-built-2026-11-12).
 
