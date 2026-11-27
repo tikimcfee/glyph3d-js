@@ -2250,3 +2250,89 @@ fn no_refusal_is_lost_while_terminals_save_their_screens() {
     );
     assert!(told > ATTEMPTS / 20, "the brain was not at its limit: {told} refused, {welcomed} welcomed");
 }
+
+/// A namespace holds no more terminals than its next brain could take back. A brain that starts
+/// with a namespace's terminals holds more for each than one that has settled: the PTY, the two
+/// saved screens the holder hands over with it until its owner thread has restored from one, and
+/// that thread's wake (five descriptors where a settled terminal is three, on macOS; four where
+/// it is two, on Linux). A namespace grown to what a settled brain could hold did not come back
+/// from a crash or an upgrade: owner threads found no descriptor for their wakes and their
+/// programs were hung up. `create` now answers `too_many`, with the arithmetic, where the next
+/// start would stop fitting. Here the limit is lowered, terminals are made until one is refused,
+/// each is given its two saved screens, and the brain is killed: the next takes all of them back.
+#[test]
+fn a_namespace_holds_no_more_terminals_than_its_next_brain_can_take_back() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 96;
+    let per_terminal = if cfg!(target_os = "linux") { 4 } else { 5 };
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let two_screens = |id: &str| {
+        Op::Create(Create {
+            id: id.into(),
+            argv: Some(["sh", "-c", TWO_SCREENS].map(String::from).to_vec()),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        })
+    };
+    let (mut pids, mut handles) = (Vec::new(), Vec::new());
+    let refusal = loop {
+        let id = format!("t{}", pids.len());
+        match c.request::<CreateReply>(two_screens(&id)) {
+            Ok(r) => {
+                pids.push(r.pid);
+                let s: SubscribeReply = c.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+                handles.push(s.handle);
+            }
+            Err(e) => break e,
+        }
+        assert!(pids.len() < HARD as usize, "{} terminals under a hard limit of {HARD}", pids.len());
+    };
+    let most = pids.len();
+    println!("under a limit of {HARD}: {most} terminals, then: {refusal}");
+    assert_eq!(refusal.code(), Some(code::TOO_MANY), "{refusal}\n{}", d.log());
+    let said = refusal.to_string();
+    for part in [
+        format!("holds {most} terminal(s) and can hold {most}"),
+        format!("needs {per_terminal} descriptors for each"),
+        format!("open-file limit is {HARD}"),
+    ] {
+        assert!(said.contains(&part), "the refusal has the arithmetic ({part:?}): {said}");
+    }
+    // Refused by count, not by running out: the brain had descriptors to spare for more.
+    assert!(most as u64 * per_terminal < HARD && most >= 8, "{most} terminals");
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert!(st.errors.iter().any(|e| e.code == code::TOO_MANY), "{:?}", st.errors);
+
+    two_saved_screens_each(&d, &mut c, &handles);
+
+    // The next brain takes every one of them back: none hung up for want of a descriptor.
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    assert_eq!(c.welcome.generation, Some(2), "one restart, not a string of failed ones\n{}", d.log());
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.len(), most, "every terminal came to the next brain\n{}", d.log());
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(pids.iter().all(|p| alive(*p)), "a program was ended by the restart\n{}", d.log());
+    let log = d.log();
+    assert!(!log.contains("could not be restored") && !log.contains("hanging up"), "{log}");
+    // And it holds the line too: one more is still one too many, and one fewer makes room for one.
+    let again = c.request::<CreateReply>(two_screens("one-more")).expect_err("one more than the next start can take");
+    assert_eq!(again.code(), Some(code::TOO_MANY), "{again}");
+    let _: Empty = c.request(Op::Kill(Kill { id: "t0".into(), signal: None })).unwrap();
+    let _: CreateReply = c.request(two_screens("in-its-place")).expect("a terminal in the place of the one that ended");
+}

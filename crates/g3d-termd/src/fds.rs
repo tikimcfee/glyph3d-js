@@ -11,6 +11,10 @@ use std::sync::{RwLock, RwLockReadGuard};
 pub const WAKE: u64 = if cfg!(any(target_os = "linux", target_os = "android")) { 1 } else { 2 };
 /// A terminal, settled: its PTY and its owner thread's wake.
 pub const TERMINAL: u64 = 1 + WAKE;
+/// A terminal while a brain starts: also the two saved screens the holder hands over with it,
+/// which its owner thread holds until it has restored from one.
+pub const TERMINAL_AT_START: u64 = TERMINAL + 2;
+
 /// This process's open-file limit (the soft one, which a brain raises to the hard one at its
 /// start).
 pub fn limit() -> u64 {
@@ -24,6 +28,9 @@ pub fn open_now() -> Option<u64> {
     Some(listed.saturating_sub(1)) // the listing's own
 }
 
+/// What a brain starting with this namespace's terminals keeps free beside them: its own
+/// comings and goings while it restores (the log reopened, a file read).
+pub const START_RESERVE: u64 = 8;
 /// How near its limit a brain treats as "at it" when it accepts a connection (`Spare::accept`).
 pub const NEAR: u64 = 64;
 

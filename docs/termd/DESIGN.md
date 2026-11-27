@@ -1198,10 +1198,24 @@ fail there, which ended whichever process was reading:
   screen is kept.
 - **A starting brain, handed the listener or a terminal.** It can't serve without them: it says
   which and exits, and the holder's count of failed starts and `brain_failed` take it from there.
-  A brain at its start holds more than one that has settled: each terminal's PTY, its two saved
-  screens until its owner thread has restored from them, and that thread's wake. So a namespace
-  can run more terminals than its next brain could take back (by this arithmetic, not a run: on
-  macOS a settled brain holds three descriptors a terminal and a starting one five).
+- **A namespace's size.** A brain at its start holds more for a terminal than one that has
+  settled: the PTY, the two saved screens the holder hands over with it until its owner thread
+  has restored from one, and that thread's wake (`fds.rs`: five descriptors where a settled
+  terminal is three, on macOS; four where it is two, on Linux). So a namespace grown to what a
+  settled brain can hold did not come back whole. Tried under a hard limit of 96: 27 terminals
+  ran, the brain was killed, and the next one logged `terminal t26: wake fd: Too many open files
+  (os error 24); hanging up its program`: a restart ended a person's shell. `create` now
+  answers `too_many` where the next start would stop fitting (`Server::room_for_another`): the
+  terminals after it, times the start's cost each, plus what the brain holds of its own (counted
+  at its start) and 8 to spare, against the limit. Under 96 that is 15 terminals (`this namespace
+  holds 15 terminal(s) and can hold 15: an engine that starts with them … needs 5 descriptors
+  for each … and 20 for itself, and its open-file limit is 96`), and all 15 come back. At the
+  limits daemons really run at (61,440 on the M2, where the system has 511 PTYs; 524,288 under
+  systemd) the count is far past anything else's.
+  Chosen over a start that takes back what fits and names the rest: the refusal is arithmetic at
+  the one place a namespace grows, the same on every start, and it leaves nothing to carry
+  between brains; a start that leaves terminals behind leaves them running with no one reading
+  them, which is the state this is meant to keep a person out of.
 - **The holder, starting a brain.** It costs the holder two descriptors (the link's pair, closed
   again but for one end) and nothing per terminal: a message queued for a brain shares the
   descriptor the holder keeps (`holder.rs`, `Kept`), where it used to carry a `dup` of it. With

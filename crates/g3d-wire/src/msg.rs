@@ -99,6 +99,9 @@ pub mod code {
     /// (1.2) The program's unread-input buffer had no room: a `key` or `mouse` hears it in its
     /// reply, an `INPUT` (which has none) in an `error` event.
     pub const INPUT_FULL: &str = "input_full";
+    /// (1.6) `create`: the namespace holds as many terminals as the daemon's engine could take
+    /// back at its next start within its open-file limit. The message has the arithmetic.
+    pub const TOO_MANY: &str = "too_many";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";

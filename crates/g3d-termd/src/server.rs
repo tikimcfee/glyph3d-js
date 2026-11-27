@@ -66,7 +66,7 @@ pub struct Server {
     /// in the registry before the leaving ends every terminal.
     leaving: AtomicBool,
     /// The descriptors this brain holds that are no terminal's and no connection's, counted
-    /// once at its start: what the arithmetic of its limit starts from (`near_limit`).
+    /// once at its start: what the arithmetic of its limit starts from (`room_for_another`).
     fd_base: u64,
 }
 
@@ -91,6 +91,27 @@ impl Server {
     fn near_limit(&self) -> bool {
         let held = self.fd_base + self.conns.load(SeqCst) as u64 + self.reg.len() as u64 * fds::TERMINAL;
         fds::limit().saturating_sub(held) < fds::NEAR
+    }
+
+    /// Whether the namespace may grow by one terminal: `Err` says why not. A brain that starts
+    /// with a namespace's terminals (after a crash, at an upgrade) holds more for each than one
+    /// that has settled: its PTY, the two saved screens the holder hands over with it until its
+    /// owner thread has restored from one, and that thread's wake. A namespace grown to what a
+    /// settled brain can hold could not be taken back by the next one: owner threads found no
+    /// descriptor for their wakes and their programs were hung up, or the brain could not start
+    /// at all. So the count stops where the next start still fits.
+    fn room_for_another(&self) -> Result<(), String> {
+        let (limit, own, now) = (fds::limit(), self.fd_base + fds::START_RESERVE, self.reg.len() as u64);
+        if own + (now + 1) * fds::TERMINAL_AT_START <= limit {
+            return Ok(());
+        }
+        Err(format!(
+            "this namespace holds {now} terminal(s) and can hold {}: an engine that starts with them (after a \
+             crash, at an upgrade) needs {} descriptors for each while it takes them back (the PTY, two saved \
+             screens, its wake) and {own} for itself, and its open-file limit is {limit}",
+            limit.saturating_sub(own) / fds::TERMINAL_AT_START,
+            fds::TERMINAL_AT_START
+        ))
     }
 
     async fn stop_creating(&self, still: impl FnOnce() -> bool) -> bool {
@@ -957,6 +978,11 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 } else {
                     reply_err(&c.out, req, code::EXISTS, format!("terminal {:?} exists", spec.id));
                 }
+                return Flow::Continue;
+            }
+            if let Err(why) = srv.room_for_another() {
+                srv.hub.errors.record(code::TOO_MANY, Some(&spec.id), why.clone());
+                reply_err(&c.out, req, code::TOO_MANY, why);
                 return Flow::Continue;
             }
             let (id, cols, rows) = (spec.id.clone(), spec.cols, spec.rows);

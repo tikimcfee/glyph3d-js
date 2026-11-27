@@ -21,7 +21,7 @@ a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_st
 trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
 marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
 why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
-`no_descriptors`). The daemon on branch `termd` speaks all of 1.6 and
+`no_descriptors`, the `too_many` code). The daemon on branch `termd` speaks all of 1.6 and
 announces `proto` `[1, 6]`.
 
 ## At a glance
@@ -248,6 +248,7 @@ Error codes, the same for every op:
 | `not_owner` | the op needs the `own` role |
 | `alt_screen` | `view` on a terminal showing its alternate screen, which has no scrollback |
 | `spawn_failed` | the program could not be started; `message` says why |
+| `too_many` | (1.6) `create`: the namespace holds as many terminals as the daemon could take back at its next start (after a crash, at an upgrade) within its open-file limit. `message` has the arithmetic: how many it holds and can hold, what each costs then, and the limit. A terminal that ends makes room for one; a higher limit (the daemon's hard `RLIMIT_NOFILE`) takes a new namespace |
 | `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
 | `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
@@ -915,7 +916,7 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
-the request, event and connection codes above (`spawn_failed`, `input_full`, `panic`,
+the request, event and connection codes above (`spawn_failed`, `too_many`, `input_full`, `panic`,
 and `no_descriptors` with how many connections were refused) plus `lagged` (a lossy
 subscriber fell behind and was resynced), `restore` (a terminal that could not come back),
 `upgrade_failed`, `brain_crash`, `brain_watchdog` and `brain_failed` (why this brain started, and
@@ -1393,7 +1394,8 @@ writes, and send keystrokes as `INPUT`.
   why: `daemon.exit_reason` (`"stop"`, `"sigterm"`, `"idle"`) in the follower's last document, the
   same word in the `ERROR`'s message. A daemon at its open-file limit says so: `ERROR`
   `no_descriptors` to a connection it has no descriptor for (it was dropped unanswered or left
-  waiting, by system). `create` answers `busy` in a namespace that is
+  waiting, by system), and `too_many` for a `create` past what its next start could take back
+  (such a namespace lost terminals at a restart). `create` answers `busy` in a namespace that is
   leaving. The status document's `saved_seq` is what the daemon's holder has confirmed it keeps,
   with the error `unsaved` when it could not. Additive: a 1.5 client reads an `ERROR` whose code
   it doesn't know and a closed connection, where it read a closed connection before, and ignores
