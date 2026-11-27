@@ -237,18 +237,20 @@ fn install_signals() -> OwnedFd {
     rd
 }
 
-/// Raises the soft fd limit to the hard one and returns the original, which children get back.
-fn raise_nofile() -> libc::rlim_t {
-    // SAFETY: getrlimit/setrlimit on a struct we own.
-    unsafe {
-        let mut rl: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
-            return 1024;
+/// Raises the holder's soft open-file limit (it keeps every terminal's PTY master and saved
+/// screens) and says so. Returns what it was: every process the holder starts gets that back.
+fn raise_nofile(resumed: bool) -> libc::rlim_t {
+    match crate::raise_nofile() {
+        // A resumed holder (its re-exec) kept the limit the first image raised: nothing to say.
+        Ok(l) if resumed && l.now == l.was => l.was,
+        Ok(l) => {
+            log(&format!("{}; programs start with {}", l.said(), l.was));
+            l.was
         }
-        let orig = rl.rlim_cur;
-        rl.rlim_cur = rl.rlim_max;
-        libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
-        orig
+        Err(e) => {
+            log(&format!("open files: the soft limit can't be read ({e}); programs start with 1024"));
+            1024
+        }
     }
 }
 
@@ -550,7 +552,7 @@ pub fn run(cfg: Config) -> ! {
     let _ = lock.set_len(0);
     let _ = lock.rewind();
     let _ = writeln!(lock, "{}", std::process::id());
-    let nofile = raise_nofile();
+    let nofile = raise_nofile(false);
     let sig = install_signals();
     let marks = shm::create("g3d-termd seq_marks", cfg.max_terminals * MARK_BYTES)
         .unwrap_or_else(|e| die(&format!("seq_marks: {e}")));
@@ -646,7 +648,7 @@ pub fn resume(cfg: Config, fd: i32) -> ! {
     let lock = (rec.lock >= 0).then(|| std::fs::File::from(own(rec.lock)));
     let marks = own(rec.marks);
     let exe = std::env::current_exe().unwrap_or_else(|e| die(&format!("own executable: {e}")));
-    let _ = raise_nofile();
+    let _ = raise_nofile(true);
     let sig = install_signals();
     // The previous image blocked them for its exec: what arrived since is delivered now.
     mask_handled(libc::SIG_UNBLOCK);
@@ -1144,11 +1146,7 @@ impl Holder {
                 }
                 libc::fcntl(child_fd, libc::F_SETFD, 0);
                 spawn::reset_signals_and_mask();
-                let mut rl: libc::rlimit = std::mem::zeroed();
-                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                    rl.rlim_cur = nofile;
-                    libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
-                }
+                crate::set_soft_nofile(nofile);
                 libc::execv(path.as_ptr(), argv.as_ptr());
                 let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 libc::write(err_fd, (&raw const e).cast(), 4);
@@ -1776,11 +1774,7 @@ impl Holder {
                     libc::fcntl(fd, libc::F_SETFD, 0);
                 }
                 spawn::reset_signals_and_mask();
-                let mut rl: libc::rlimit = std::mem::zeroed();
-                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                    rl.rlim_cur = nofile;
-                    libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
-                }
+                crate::set_soft_nofile(nofile);
                 libc::execv(path.as_ptr(), argv.as_ptr());
                 let msg = b"{\"ok\":false,\"error\":\"exec failed\"}\n";
                 libc::write(1, msg.as_ptr().cast(), msg.len());

@@ -43,6 +43,114 @@ pub fn pipe(nonblock: bool) -> std::io::Result<(rustix::fd::OwnedFd, rustix::fd:
     }
 }
 
+/// A process's soft open-file limit (`RLIMIT_NOFILE`) before and after [`raise_nofile`], with
+/// its hard limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nofile {
+    pub was: libc::rlim_t,
+    pub now: libc::rlim_t,
+    pub hard: libc::rlim_t,
+    /// Why the system refused the raise, when it did.
+    pub error: Option<String>,
+}
+
+impl Nofile {
+    /// One log line: what the limit was and is.
+    pub fn said(&self) -> String {
+        let n = |v: libc::rlim_t| if v == libc::RLIM_INFINITY { "unlimited".to_owned() } else { v.to_string() };
+        let (was, now, hard) = (n(self.was), n(self.now), n(self.hard));
+        match &self.error {
+            _ if self.now > self.was => format!("open files: soft limit {was} raised to {now} (hard limit {hard})"),
+            Some(e) => format!(
+                "open files: soft limit {was} could not be raised (hard limit {hard}): {e}; terminals stop where it runs out"
+            ),
+            None => format!("open files: soft limit {was} is all the system allows (hard limit {hard})"),
+        }
+    }
+}
+
+/// Raises this process's soft open-file limit to its hard limit, or as near it as the system
+/// allows, and says what it was and is. The holder and the brain each hold a few descriptors per
+/// terminal (the PTY master, its saved screens, the owner thread's wake), and the soft limit a
+/// shell hands down is small where the hard limit is not (256 on macOS, 1024 on Linux): about a
+/// hundred terminals. A process a daemon starts gets the first value back ([`set_soft_nofile`]):
+/// a program that uses `select()` breaks past 1024.
+pub fn raise_nofile() -> std::io::Result<Nofile> {
+    // SAFETY: getrlimit and setrlimit on a struct we own.
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (was, hard) = (rl.rlim_cur, rl.rlim_max);
+        let mut error = None;
+        for want in nofile_targets(hard) {
+            if want <= was {
+                break;
+            }
+            let ask = libc::rlimit { rlim_cur: want, rlim_max: hard };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &ask) == 0 {
+                error = None;
+                break;
+            }
+            error = Some(format!("setrlimit {want}: {}", std::io::Error::last_os_error()));
+        }
+        // What the kernel says now is the answer, whatever the calls returned.
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Nofile { was, now: rl.rlim_cur, hard, error })
+    }
+}
+
+/// The soft limits worth asking for, the best first.
+fn nofile_targets(hard: libc::rlim_t) -> Vec<libc::rlim_t> {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS's hard limit is usually "unlimited", which its kernel doesn't mean: a process opens
+        // at most `kern.maxfilesperproc` files, and setrlimit(2) says a soft limit of
+        // RLIM_INFINITY is refused ("use min(OPEN_MAX, rlim_max)"). So the real ceiling, then
+        // OPEN_MAX (10240, <sys/syslimits.h>) for a kernel that refuses that too.
+        const OPEN_MAX: libc::rlim_t = 10240;
+        let mut per_proc: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: sysctlbyname into an int we own, with its size.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut per_proc).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        let mut v = Vec::new();
+        if ok && per_proc > 0 {
+            v.push(hard.min(per_proc as libc::rlim_t));
+        }
+        v.push(hard.min(OPEN_MAX));
+        v
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![hard]
+    }
+}
+
+/// Sets this process's soft open-file limit, leaving the hard one. For a child between `fork`
+/// and `exec`, which starts with the limit the daemon was started with, not the daemon's raised
+/// one: only async-signal-safe calls.
+pub fn set_soft_nofile(soft: libc::rlim_t) {
+    // SAFETY: getrlimit and setrlimit on a struct on this stack.
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            rl.rlim_cur = soft.min(rl.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+        }
+    }
+}
+
 /// The hold protocol's `[major, minor]` (holder ↔ brain). A brain speaks exactly one major; a
 /// minor only adds messages and fields. 2: `spawn` names the program's `path` apart from its
 /// `argv` (a login shell execs `/bin/bash` as `-bash`), and the holder no longer searches `PATH`.

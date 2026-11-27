@@ -148,11 +148,7 @@ pub fn spawn(plan: &Plan, nofile: libc::rlim_t, cgroup: Option<&std::ffi::CStr>)
             // leaves `SA_RESTART` set and `1..32` misses real-time signals on Linux.
             reset_signals_and_mask();
             // The holder raised its own fd limit; programs using select() break above 1024.
-            let mut rl: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                rl.rlim_cur = nofile;
-                libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
-            }
+            crate::set_soft_nofile(nofile);
             if libc::setsid() < 0 {
                 fail(1);
             }

@@ -1083,12 +1083,38 @@ mod launchd {
     }
 }
 
+/// The soft open-file limit the daemon was started with (0: not known), which the brain raised
+/// for itself at its start (server.rs). The tools it runs to read the session get it back.
+static STARTER_NOFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_starter_nofile(soft: libc::rlim_t) {
+    STARTER_NOFILE.store(soft, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A tool the brain runs (`busctl`, `launchctl`, `defaults`) starts with the open-file limit the
+/// daemon was started with, as a terminal's program does, not the brain's raised one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn starter_limits(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let soft = STARTER_NOFILE.load(std::sync::atomic::Ordering::SeqCst);
+    if soft > 0 {
+        // SAFETY: getrlimit and setrlimit between fork and exec, both async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                g3d_hold::set_soft_nofile(soft as libc::rlim_t);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Runs `cmd` to its end within `timeout` (killed past it), returning its stdout.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_bounded(mut cmd: std::process::Command, what: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::Instant;
+    starter_limits(&mut cmd);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("{what}: {e}"))?;
     // Read as it runs, so a big answer can't fill the pipe and stall the child.
@@ -1310,7 +1336,10 @@ mod platform {
 
     /// The user's `AppleLocale` as `<language>_<region>.UTF-8`, when it names a region.
     fn apple_locale() -> Option<String> {
-        let out = Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLocale"]).output().ok()?;
+        let mut cmd = Command::new("/usr/bin/defaults");
+        cmd.args(["read", "-g", "AppleLocale"]);
+        super::starter_limits(&mut cmd);
+        let out = cmd.output().ok()?;
         let s = String::from_utf8_lossy(&out.stdout);
         let tag = s.trim().split('@').next().unwrap_or("");
         (out.status.success() && tag.contains('_') && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))

@@ -124,6 +124,16 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
         crate::log(&format!("test hook: {p} exists; this brain exits at start"));
         std::process::exit(3);
     }
+    // The holder starts every process with the soft open-file limit the daemon was started with,
+    // this brain too. It holds each terminal's PTY master and its owner thread's wake, and every
+    // client connection: a shell's limit (256 on macOS) is about eighty terminals.
+    match g3d_hold::raise_nofile() {
+        Ok(l) => {
+            crate::log(&l.said());
+            env::set_starter_nofile(l.was);
+        }
+        Err(e) => crate::log(&format!("open files: the soft limit can't be read ({e})")),
+    }
     let engine = snapshot_engine();
     let mut start = hold::start(fd, &engine);
     let w = &start.hold.welcome;

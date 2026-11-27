@@ -1305,3 +1305,71 @@ fn a_resize_the_emulator_refuses_is_an_error_and_changes_nothing() {
     }
     assert_eq!(size(&mut a), (90, 20, SubscriberCounts { own: 1, attach: 1, watch: 0 }));
 }
+
+/// The starter's soft open-file limit doesn't cap a namespace's terminals. Each terminal costs
+/// the holder and the brain a few descriptors (the PTY master, its saved screens, the owner's
+/// wake), and a shell's soft limit is small where its hard limit is not (256 on macOS, 1024 on
+/// Linux): both processes raise their own soft limit at start and say so in the log, and a
+/// program still starts with the limit the daemon was started with.
+#[test]
+fn a_low_open_file_limit_at_start_does_not_cap_the_terminals() {
+    use std::os::unix::process::CommandExt;
+    const SOFT: libc::rlim_t = 64;
+    const TERMINALS: usize = 60;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, _| {
+        // SAFETY: getrlimit and setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut rl: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl);
+                rl.rlim_cur = SOFT;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    // Each prints (so each has a screen to save, which the holder keeps), then says its own limit.
+    for i in 0..TERMINALS {
+        let id = format!("t{i}");
+        let r = c.request::<CreateReply>(Op::Create(Create {
+            id: id.clone(),
+            argv: Some(["sh", "-c", "printf 'LIMIT<%s>' \"$(ulimit -n)\"; exec sleep 100"].map(String::from).to_vec()),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        }));
+        if let Err(e) = r {
+            panic!("terminal {i} of {TERMINALS} under a soft limit of {SOFT}: {e}\n{}", d.log());
+        }
+    }
+    let mut subs = Vec::new();
+    for i in 0..TERMINALS {
+        subs.push(d.client());
+        let _ = subscribe(subs.last_mut().unwrap(), &format!("t{i}"), Role::Attach, None);
+    }
+    // Every one runs, saved its screen, and got the starter's limit back.
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+        assert_eq!(st.terminals.len(), TERMINALS, "{}", d.log());
+        if st.terminals.iter().all(|t| t.saved_seq.is_some_and(|s| s == t.seq && s > 0)) {
+            break;
+        }
+        assert!(Instant::now() < until, "not every terminal saved its screen\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for i in [0, TERMINALS - 1] {
+        let cap: CaptureReply = c
+            .request(Op::Capture(Capture { id: format!("t{i}"), format: None, history_rows: None, unwrap: None }))
+            .unwrap();
+        assert!(cap.text.contains(&format!("LIMIT<{SOFT}>")), "t{i} printed {:?}", cap.text);
+    }
+    let log = d.log();
+    for who in ["holder", "brain"] {
+        let said = log.lines().find(|l| l.contains(who) && l.contains("open files"));
+        let said = said.unwrap_or_else(|| panic!("the {who} did not log its open-file limit:\n{log}"));
+        assert!(said.contains(&format!("soft limit {SOFT} raised to")), "{said}");
+    }
+    assert!(!log.contains("Too many open files"), "{log}");
+}

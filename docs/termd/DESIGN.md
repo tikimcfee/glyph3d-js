@@ -90,7 +90,8 @@ process that outlives the brain. Its whole job, and nothing else:
 1. the namespace: the lock (holding its pid), the listening socket, daemonizing (a systemd user
    service, else the double fork), the hourly `utimes` re-stamp of both, `PR_SET_NAME` `g3d-termd`;
 2. the shells: spawning on a PTY when the brain asks (`IUTF8`, the slave opened before
-   `TIOCSWINSZ`, every signal disposition and the mask reset, the soft `RLIMIT_NOFILE` put back,
+   `TIOCSWINSZ`, every signal disposition and the mask reset, the soft `RLIMIT_NOFILE` put back (its own
+   raised at start: [Open files](#open-files)),
    `close_range`, `execve` with the brain's environment and `PATH` lookup in it, the exec error back
    through a close-on-exec pipe), reaping (and, Linux, the terminals' orphans: it is their
    subreaper), keeping each master fd and exit status until the brain releases the terminal, and
@@ -1079,8 +1080,8 @@ spawn, the holder (single-threaded, so `fork` is safe):
   slave, `dup2` onto 0/1/2, every signal disposition back to default and the mask cleared (an
   ignored signal stays ignored across `exec`, so a holder that ignores `SIGINT` would otherwise
   hand every shell a dead Ctrl-C), the soft `RLIMIT_NOFILE` back to its value at the holder's
-  start (the holder raises its own to the hard limit; programs using `select()` break above 1024,
-  so children get the original), close every fd above 2 (Linux: `close_range(3, ~0, 0)`; macOS,
+  start (the holder raises its own toward the hard limit, [Open files](#open-files); programs
+  using `select()` break above 1024, so children get the original), close every fd above 2 (Linux: `close_range(3, ~0, 0)`; macOS,
   which has none: the list of the holder's open fds, taken just before the fork, which is exact
   because the holder is one thread; not a loop to `getdtablesize()`, which is 61,440 `fcntl`s on
   the M2), `chdir`, `execve` the resolved path. An exec
@@ -1094,6 +1095,35 @@ spawn, the holder (single-threaded, so `fork` is safe):
 Signals go through the holder: `kill` is the [close rule](#process-trees) on the terminal's tree, run
 by the holder, which closes its copy of the PTY at once (the brain's close then hangs it up). Resize
 (`TIOCSWINSZ`) and I/O stay in the brain, on its own copy of the fd.
+
+### Open files
+
+Each terminal costs both processes a few descriptors for its whole life: the holder its PTY master
+and its two newest saved screens; the brain its copy of the master and its owner thread's wake (a
+pipe off Linux: two descriptors), beside one for each client connection. The soft `RLIMIT_NOFILE` a shell hands down
+is small where the hard limit is not (256 on macOS, 1024 on Linux), so a daemon that kept it ran out
+at about a hundred terminals: `create` failed `spawn_failed` with "Too many open files" (found by
+the native wall at about 120 terminals from a default macOS shell).
+
+- **Both raise their own soft limit at start, and log it** (`g3d_hold::raise_nofile`): `open files:
+  soft limit 256 raised to 61440 (hard limit unlimited)`. Linux: to the hard limit. macOS: its hard
+  limit is usually "unlimited", which its kernel doesn't mean (a process opens at most
+  `kern.maxfilesperproc` files, 61,440 on the M2) and which setrlimit(2) says a soft limit may not
+  be, so to the lesser of the hard limit and `kern.maxfilesperproc`, else `OPEN_MAX` (10,240). A
+  raise the system refuses is logged with its reason, never passed over: the daemon then serves
+  what the limit allows.
+- **The brain raises its own** because the holder starts every process, the brain too, with the
+  soft limit the daemon was started with (it has no way to tell a child that wants the raised
+  one). Before this the brain ran at the starter's limit however high the holder's was, and it is
+  the one that runs short first.
+- **Nothing a daemon starts inherits the raise** (`g3d_hold::set_soft_nofile`): a terminal's
+  program, the brain's candidates and the holder's record check get the starter's limit back
+  between `fork` and `exec`, and so do the tools the brain runs to read the session (`busctl`,
+  `launchctl`, `defaults`).
+
+Measured on the M2 (2026-11-27), a daemon started under `ulimit -S -n 256` with 150 terminals of `sleep`: the
+holder held 163 descriptors and the brain 464, and a terminal's own `ulimit -n` read 256. The
+system's own ceiling is next: macOS allows 511 PTYs in all (`kern.tty.ptmx_max`).
 
 ### Process trees
 
@@ -1152,6 +1182,7 @@ tests and `tests/holder.rs` among them), `termd-relay-check` and `wall-e2e` pass
 | `TIOCSWINSZ` on a fresh master | works at once | `ENOTTY` until the slave is opened: open the slave first, on both |
 | process RSS (status) | `/proc/<pid>/statm` | `proc_pidinfo(PROC_PIDTASKINFO)`; tests use `ps -o rss=` on both and fail loud when it can't measure |
 | process trees | a cgroup leaf per terminal in the namespace's delegated user service (`systemd-run --user`, [Process trees](#process-trees)) | the session (`proc_listallpids` + `getsid`, `proc_pidinfo` for names and zombies); a leftover's end is kqueue `NOTE_EXIT` on each member (`tree::ExitWatch`: no subreaper). Proven on the M2: a close ends the whole session, the holder's death every session, `processes` matches `ps` on the tty, a leftover holds an idle namespace until it ends, a `setsid`'d child leaves the tree (MACOS.md) |
+| the daemon's own open-file limit ([Open files](#open-files)) | soft raised to hard | soft raised to the lesser of hard and `kern.maxfilesperproc`, else `OPEN_MAX`: an unlimited soft limit is not one macOS promises to take |
 | OOM preference | brain raises `oom_score_adj` | none |
 | process names | `PR_SET_NAME` | none (no `prctl`) |
 | parent death | not `PR_SET_PDEATHSIG` (it reaches only direct children): the service manager ends the holder's cgroup when it dies, and the brain, seeing the hold link close, ends every tree | the brain ends every session tree; waiting on a process that isn't its child: `pidfd_open` + `poll` on Linux, kqueue `EVFILT_PROC` `NOTE_EXIT` on macOS |
