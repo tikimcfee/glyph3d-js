@@ -1092,7 +1092,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   keeps U+FFFD where xterm drops the bytes).
 - Go: `cd cli && go test ./...` runs the relay's termd client against a private daemon (it needs
   `cargo build -p g3d-termd`, or `G3D_TERMD_BIN`; `G3D_TEST_RUN_DIR` keeps its sockets out of the
-  system temp dir): the holder's death is loud, a brain restart is ridden, and the relay's status
+  system temp dir; and a checkout that is not itself under `/tmp`: the relay's file sandbox always
+  allows `/tmp`, so four of `fs_test.go`'s tests, which need a directory outside the allowed
+  roots, fail in a clone made there, as they did in this round's first Linux run): the holder's death is loud, a brain restart is ridden, and the relay's status
   connection (`TestTermdStatus*`) reads every state from its side of the socket (absent, ok,
   restarting across a crash, unreachable past the grace with the holder stopped, ok again with the
   orphans re-adopted, absent after `stop`, lost when the holder dies) and its display plane keeps

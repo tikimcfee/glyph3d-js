@@ -1214,7 +1214,8 @@ fail there, which ended whichever process was reading:
   terminals after it, times the start's cost each, plus what the brain holds of its own (counted
   at its start) and 8 to spare, against the limit. Under 96 that is 15 terminals (`this namespace
   holds 15 terminal(s) and can hold 15: an engine that starts with them … needs 5 descriptors
-  for each … and 20 for itself, and its open-file limit is 96`), and all 15 come back. At the
+  for each … and 20 for itself, and its open-file limit is 96`), and all 15 come back (Linux,
+  where the cost is 4: 19, and all 19). At the
   limits daemons really run at (61,440 on the M2, where the system has 511 PTYs; 524,288 under
   systemd) the count is far past anything else's.
   Chosen over a start that takes back what fits and names the rest: the refusal is arithmetic at
@@ -1241,7 +1242,8 @@ fail there, which ended whichever process was reading:
   allocated under a lock the refusal holds alone (`fds::allocating`), and near the limit a
   `create` in flight finishes first. That was measured, not assumed: with eight terminals saving
   a screen every 5 ms at the limit, 7 to 9 of 4,000 connections were dropped unanswered until
-  the lock; then none. What is left is code that is not ours opening a file in that moment (a
+  the lock; then none (and on Linux, 4,000 of 4,000 answered, with 49 connections fitting under a
+  limit of 64). What is left is code that is not ours opening a file in that moment (a
   library, the log's rotation). Refusals are logged once a second at most, with their count,
   and the count is in the status document's errors.
 
