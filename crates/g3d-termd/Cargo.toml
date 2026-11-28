@@ -14,7 +14,7 @@ publish.workspace = true
 # exits at start, a named engine, a file standing in for the user manager). Only the tests turn it
 # on (`cargo test --features g3d-termd/test-hooks`; tests/restart.rs fails loud without it), so a
 # release binary has none of them.
-test-hooks = []
+test-hooks = ["g3d-hold/test-hooks"]
 
 [[bin]]
 name = "g3d-termd"

@@ -99,6 +99,9 @@ pub mod code {
     /// (1.2) The program's unread-input buffer had no room: a `key` or `mouse` hears it in its
     /// reply, an `INPUT` (which has none) in an `error` event.
     pub const INPUT_FULL: &str = "input_full";
+    /// (1.6) `create`: the namespace holds as many terminals as the daemon's engine could take
+    /// back at its next start within its open-file limit. The message has the arithmetic.
+    pub const TOO_MANY: &str = "too_many";
     // Connection-level (ERROR frames).
     pub const BAD_FRAME: &str = "bad_frame";
     pub const VERSION: &str = "version";
@@ -110,9 +113,23 @@ pub mod code {
     /// (1.6) The namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its
     /// terminals are ended and nothing will listen at its socket. Not a restart: don't reconnect.
     pub const EXITING: &str = "exiting";
+    /// (1.6) The daemon is at its open-file limit and has no descriptor for this connection. Its
+    /// terminals run on; a connection or a terminal that closes frees one.
+    pub const NO_DESCRIPTORS: &str = "no_descriptors";
     // `error` events only.
     /// The terminal failed inside termd; `exit` and `closed` follow.
     pub const PANIC: &str = "panic";
+}
+
+/// (1.6) Why a namespace leaves (PROTOCOL.md, "A namespace that leaves"): the status document's
+/// `daemon.exit_reason`, and the word in parentheses in an `ERROR` `exiting`'s message.
+pub mod exit_reason {
+    /// A client asked (`stop`).
+    pub const STOP: &str = "stop";
+    /// `SIGTERM` to the holder.
+    pub const SIGTERM: &str = "sigterm";
+    /// The idle rule: no terminals, no leftovers and no connections but status followers.
+    pub const IDLE: &str = "idle";
 }
 
 /// A `REQUEST`: the client's `req` plus one op.
@@ -492,8 +509,12 @@ pub struct StatusDaemon {
     pub ns: Option<String>,
     pub socket: String,
     pub log: String,
-    /// Only in the last document before an empty namespace leaves (idle exit, `stop`).
+    /// Only in the last document before the namespace leaves (idle exit, `stop`, the holder's
+    /// `SIGTERM`).
     pub exiting: bool,
+    /// (1.6) With `exiting`: why, one of [`exit_reason`]'s values. Absent in every other document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
     pub instance: String,
     /// When the holder started: the namespace's age.
     pub started_at: u64,

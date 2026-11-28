@@ -845,7 +845,7 @@ fn status(target: &Target, json: bool, follow: bool, interval: Option<u64>, wind
                         show(&doc);
                         if doc.daemon.exiting {
                             if !json {
-                                eprintln!("g3d: the namespace left (empty)");
+                                eprintln!("g3d: the namespace left{}", g3d::render::left_why(&doc.daemon));
                             }
                             return;
                         }

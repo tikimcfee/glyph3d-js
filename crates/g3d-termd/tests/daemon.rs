@@ -932,8 +932,18 @@ fn taking_from_a_wedged_owner_frees_the_terminal() {
     let mut seen = Seen::default();
     read_until(&mut b, &mut seen, 10, |s| s.output.len() > 4 << 20);
     assert!(seen.gaps.is_empty(), "the taker owns with flow block: no gaps {:?}", seen.gaps);
-    let after = seq_now();
-    assert!(after > frozen + (4 << 20), "the program stayed frozen at {frozen} (now {after})");
+    // `list` says so too, once it has caught up: a terminal's listed seq is published a moment
+    // after a chunk has gone to its subscribers, so a `list` asked just as the taker's stream
+    // crossed the mark can read one chunk short of it (it did, once, on a busy machine).
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let after = seq_now();
+        if after > frozen + (4 << 20) {
+            break;
+        }
+        assert!(Instant::now() < until, "the program stayed frozen at {frozen} (now {after})");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let l2: ListReply = l.request(Op::List).unwrap();
     assert_eq!(l2.terminals[0].subscribers, SubscriberCounts { own: 1, attach: 1, watch: 0 });
 }
@@ -1619,7 +1629,8 @@ fn a_take_with_a_size_from_a_wedged_owner_reads_the_old_sizes_bytes_first() {
 /// A namespace that leaves on purpose says so to every connection (protocol 1.6): `ERROR`
 /// `exiting`, after whatever was already on its way (a subscriber's `exit` and `closed`), where a
 /// bare close read like a crash. A status follower hears it in its last document instead. `stop`
-/// and the holder's `SIGTERM` both.
+/// and the holder's `SIGTERM` both, and each says which it was: `daemon.exit_reason` in the
+/// follower's document, the same word in the `ERROR`'s message.
 #[test]
 fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
     // How a connection ended: the frames it got on the way, then the error that closed it.
@@ -1632,7 +1643,7 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
             }
         }
     }
-    for how in ["stop", "SIGTERM"] {
+    for (how, reason) in [("stop", exit_reason::STOP), ("SIGTERM", exit_reason::SIGTERM)] {
         let mut d = Daemon::start();
         let mut idle = d.client();
         let mut sub = d.client();
@@ -1640,6 +1651,17 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         subscribe(&mut sub, "t", Role::Attach, None);
         let mut follower = d.client();
         let _: StatusFollowReply = follower.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+        // Its first document, before anything leaves: no reason in it.
+        let first = loop {
+            let f = follower.next_frame().unwrap();
+            if f.ty == ty::EVENT
+                && f.stream == 0
+                && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+            {
+                break doc;
+            }
+        };
+        assert!(!first.daemon.exiting && first.daemon.exit_reason.is_none(), "{how}: {:?}", first.daemon.exit_reason);
         let mut asker = d.client();
         if how == "stop" {
             let _: Empty = asker.request(Op::Stop).unwrap();
@@ -1651,7 +1673,7 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         for (who, c) in [("an idle connection", &mut idle), ("the asker", &mut asker), ("a subscriber", &mut sub)] {
             let (seen, err) = end_of(c);
             assert_eq!(err.code(), Some(code::EXITING), "{how}: {who} was closed with {err:?} after {:?}", seen.trace);
-            assert!(err.to_string().contains(how), "{how}: the message says why: {err}");
+            assert!(err.to_string().contains(&format!("({reason})")), "{how}: the message says why: {err}");
             if who == "a subscriber" {
                 let n = seen.trace.len();
                 assert_eq!(
@@ -1665,8 +1687,652 @@ fn a_namespace_that_leaves_tells_every_connection_it_is_exiting() {
         // The follower: its last document, then the close; no ERROR for it.
         let (seen, err) = end_of(&mut follower);
         let last = seen.events.iter().rev().find_map(|e| if let Event::Status(doc) = e { Some(doc) } else { None });
-        assert!(last.expect("a status document").daemon.exiting, "{how}: the follower's last document says exiting");
+        let last = last.expect("a status document");
+        assert!(last.daemon.exiting, "{how}: the follower's last document says exiting");
+        assert_eq!(last.daemon.exit_reason.as_deref(), Some(reason), "{how}: and why");
         assert!(err.code().is_none(), "{how}: the follower was closed with {err:?}");
         d.stop();
     }
+}
+
+/// `stop` tells every connection as soon as it has answered the one that asked: an idle
+/// connection's `ERROR` `exiting` and a follower's last document arrive with the reply, not a
+/// fifth of a second after it (the first daemon slept 200 ms between the reply and its exit, to
+/// let the reply reach its socket; leaving waits for each connection's last frame itself).
+#[test]
+fn stop_tells_every_connection_as_soon_as_it_has_replied() {
+    // How long after the asker's reply the other two heard, in one run.
+    fn gaps() -> (Duration, Duration) {
+        let mut d = Daemon::start();
+        let mut idle = d.client();
+        let mut sub = d.client();
+        create(&mut sub, "t", &["sleep", "100"], 40, 5);
+        let mut follower = d.client();
+        let _: StatusFollowReply = follower.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+        let status = |c: &mut Client| loop {
+            let f = c.next_frame().unwrap();
+            if f.ty == ty::EVENT
+                && f.stream == 0
+                && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+            {
+                break doc;
+            }
+        };
+        assert!(!status(&mut follower).daemon.exiting);
+        let mut asker = d.client();
+        let _: Empty = asker.request(Op::Stop).unwrap();
+        let replied = Instant::now();
+        let err = idle.next_frame().unwrap_err();
+        let idle_heard = replied.elapsed();
+        assert_eq!(err.code(), Some(code::EXITING), "{err:?}");
+        let last = loop {
+            let doc = status(&mut follower);
+            if doc.daemon.exiting {
+                break doc;
+            }
+        };
+        let follower_heard = replied.elapsed();
+        assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::STOP));
+        // The asker's own: its reply came first, then the same ERROR.
+        assert_eq!(asker.next_frame().unwrap_err().code(), Some(code::EXITING));
+        d.stop();
+        (idle_heard, follower_heard)
+    }
+    // The best of three: a busy machine can hold one run's frames up, never by a sleep's 200 ms
+    // three times running.
+    let runs: Vec<(Duration, Duration)> = (0..3).map(|_| gaps()).collect();
+    println!("after stop's reply, (an idle connection, a follower) heard: {runs:?}");
+    let prompt = Duration::from_millis(100);
+    assert!(
+        runs.iter().any(|(idle, follower)| *idle < prompt && *follower < prompt),
+        "after stop's reply, an idle connection and a follower heard (three runs): {runs:?}"
+    );
+}
+
+/// The connection that asks `stop` while it follows the status document hears the end as a
+/// follower does: its reply, then its last document, and no `ERROR` (PROTOCOL.md, "A namespace
+/// that leaves"). It got the `ERROR` and no document.
+#[test]
+fn a_follower_that_asks_stop_gets_its_reply_then_its_last_document() {
+    let mut d = Daemon::start();
+    let mut c = d.client();
+    create(&mut c, "t", &["sleep", "100"], 40, 5);
+    let _: StatusFollowReply = c.request(Op::StatusFollow(StatusFollow { interval_ms: None })).unwrap();
+    let _: Empty = c.request(Op::Stop).unwrap();
+    let mut last = None;
+    let err = loop {
+        match c.next_frame() {
+            Ok(f) => {
+                if f.ty == ty::EVENT
+                    && f.stream == 0
+                    && let Ok(Event::Status(doc)) = serde_json::from_slice::<Event>(&f.payload)
+                {
+                    last = Some(doc);
+                }
+            }
+            Err(e) => break e,
+        }
+    };
+    let last = last.expect("a status document after the reply");
+    assert!(last.daemon.exiting && last.terminals.is_empty(), "its last document says so");
+    assert_eq!(last.daemon.exit_reason.as_deref(), Some(exit_reason::STOP));
+    assert!(err.code().is_none(), "a follower gets no ERROR: {err:?}");
+    d.stop();
+}
+
+/// A brain with no descriptor to spare refuses a `create` and carries on. Both processes of a
+/// namespace raise their soft open-file limit to the hard one, so the hard limit is where a
+/// brain runs out; here it is lowered and the brain's table filled with idle connections (one
+/// descriptor each). With none free, the PTY the holder hands back for a new terminal has no
+/// slot to land in: the kernel closes it as the brain reads the holder's answer (`recvmsg` fails
+/// `EMSGSIZE` on macOS, reports the fds truncated on Linux). The brain used to exit on that,
+/// taking every connection with it, and the next brain found a terminal nobody had been told of.
+/// At each distance from the limit a `create` now either works or fails `spawn_failed`, its
+/// program ended, the same brain serving the same connection.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_brain_at_its_open_file_limit_refuses_a_create_and_carries_on() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let kept = create(&mut c, "kept", &["sleep", "100"], 80, 24);
+    // The holder's children: its brain, and every terminal's program.
+    let children = |holder: u32| -> Vec<String> {
+        let out = std::process::Command::new("pgrep").args(["-P", &holder.to_string()]).output().expect("run pgrep");
+        String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect()
+    };
+    let sleep_100 = |id: &str| {
+        Op::Create(Create {
+            id: id.into(),
+            argv: Some(vec!["sleep".into(), "100".into()]),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+    };
+    // After a create, however it went: no program left over, one terminal, the same brain
+    // answering on the same connection.
+    let unharmed = |c: &mut Client, when: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while children(d.pid()).len() != 2 {
+            assert!(Instant::now() < until, "{when}: programs left: {:?}\n{}", children(d.pid()), d.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(children(d.pid()).contains(&kept.pid.to_string()), "{when}: the terminal that was there ended");
+        let l: ListReply = c.request(Op::List).unwrap();
+        assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"], "{when}");
+        let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+        assert_eq!((st.daemon.brain.pid, st.daemon.brain.generation), (brain, 1), "{when}: the brain restarted");
+    };
+
+    // Exactly the lost PTY, on every system: a test hook's id is asked of the holder while every
+    // descriptor the brain may have is taken.
+    let err =
+        c.request::<CreateReply>(sleep_100("g3d-termd-test-full-table")).expect_err("a PTY arrived in a full table");
+    assert_eq!(err.code(), Some(code::SPAWN_FAILED), "{err}\n{}", d.log());
+    assert!(
+        err.to_string().contains(&format!("no descriptor left for the terminal's PTY (open files: limit {HARD})")),
+        "the refusal says what ran out: {err}"
+    );
+    unharmed(&mut c, "the hook's full table");
+
+    // And with no hook: the brain's table filled by what fills it in use, idle connections, until
+    // one is refused (`ERROR` `no_descriptors`: the brain's spare descriptor is all that is left).
+    let connect = || -> Option<Client> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        Client::handshake(s, "filler").ok()
+    };
+    let connections =
+        |c: &mut Client| c.request::<StatusReply>(Op::Status).expect("the brain answers").status.daemon.connections;
+    let settle = |c: &mut Client, want: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while connections(c) != want as u64 {
+            assert!(Instant::now() < until, "the brain holds {} connections, not {want}", connections(c));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut fill = Vec::new();
+    while let Some(f) = connect() {
+        fill.push(f);
+        assert!(fill.len() < HARD as usize, "{} connections under a hard limit of {HARD}", fill.len());
+    }
+    println!("the brain was full after {} idle connections", fill.len());
+    assert!(fill.len() > 8, "the brain was full after {} connections", fill.len());
+    settle(&mut c, 1 + fill.len());
+
+    let mut refused = Vec::new();
+    for free in 0..=4usize {
+        if free > 0 {
+            drop(fill.pop());
+        }
+        settle(&mut c, 1 + fill.len());
+        let id = format!("x{free}");
+        match c.request::<CreateReply>(sleep_100(&id)) {
+            Ok(_) => {
+                // Descriptors enough for a whole terminal: end it, so the next round starts as this did.
+                let _: Empty = c.request(Op::Kill(Kill { id: id.clone(), signal: None })).unwrap();
+                println!("{free} descriptor(s) free: created");
+            }
+            Err(e) => {
+                assert_eq!(e.code(), Some(code::SPAWN_FAILED), "{free} free: {e}\n{}", d.log());
+                println!("{free} descriptor(s) free: {e}");
+                refused.push(e.to_string());
+            }
+        }
+        unharmed(&mut c, &format!("{free} descriptor(s) free"));
+    }
+    assert!(!refused.is_empty(), "no create was refused: the brain was never at its limit");
+
+    // And the brain that follows this one finds only that terminal to restore.
+    drop(fill);
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["kept"]);
+    assert!(d.log().contains("1 terminal(s) to restore"), "{}", d.log());
+}
+
+/// What `TWO_SCREENS` runs: it prints, waits for a line, and prints again.
+const TWO_SCREENS: &str = "echo one; read line; echo two; exec sleep 100";
+
+/// Leaves the holder two saved screens of every terminal (each running `TWO_SCREENS`, subscribed
+/// by `c` on `handles`): the most a starting brain is handed for one. The first is saved, a line
+/// is typed, the second is saved; `saved_seq` reaching `seq` twice is the proof.
+fn two_saved_screens_each(d: &Daemon, c: &mut Client, handles: &[u32]) {
+    let all_saved = |c: &mut Client, past: &[u64]| -> Vec<u64> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut st = c.request::<StatusReply>(Op::Status).unwrap().status;
+            assert_eq!(st.terminals.len(), handles.len(), "{}", d.log());
+            st.terminals.sort_by_key(|t| t.handle);
+            let saved: Vec<u64> = st.terminals.iter().map(|t| t.saved_seq.unwrap_or(0)).collect();
+            if st.terminals.iter().zip(past).all(|(t, p)| t.saved_seq == Some(t.seq) && t.seq > *p) {
+                return saved;
+            }
+            assert!(Instant::now() < until, "not every terminal saved its screen: {saved:?}\n{}", d.log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let first = all_saved(c, &vec![0; handles.len()]);
+    for h in handles {
+        c.input(*h, b"\r").unwrap();
+    }
+    let second = all_saved(c, &first);
+    assert!(first.iter().zip(&second).all(|(a, b)| b > a), "two saves each: {first:?} then {second:?}");
+}
+
+/// A holder hands every terminal to its next brain without spending a descriptor on it. It used
+/// to `dup` each one it sent (the listener, every PTY, every saved screen), so a brain's restart
+/// cost it as many again as it held, and a holder past half its open-file limit died of the first
+/// `dup` that failed: its panic aborts, and every shell went with it. Here the limit is lowered
+/// until thirty terminals with two saved screens each are past half of it; the brain is killed,
+/// and the next one has them all.
+#[test]
+fn a_holder_past_half_its_open_file_limit_hands_its_terminals_to_the_next_brain() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 176;
+    const TERMINALS: usize = 30;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let mut handles = Vec::new();
+    let mut pids = Vec::new();
+    for i in 0..TERMINALS {
+        let id = format!("t{i}");
+        pids.push(create(&mut c, &id, &["sh", "-c", TWO_SCREENS], 40, 5).pid);
+        let s: SubscribeReply = c.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+        handles.push(s.handle);
+    }
+    two_saved_screens_each(&d, &mut c, &handles);
+
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    assert_eq!(c.welcome.generation, Some(2), "one restart, not a string of failed ones\n{}", d.log());
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.len(), TERMINALS, "every terminal came to the next brain\n{}", d.log());
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(alive(d.pid()), "the holder died\n{}", d.log());
+    assert!(pids.iter().all(|p| alive(*p)), "a shell died with the brain\n{}", d.log());
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!(st.daemon.brain.last_start.restored.exact as usize, TERMINALS, "each from its newest saved screen");
+    assert!(!d.log().contains("panicked"), "{}", d.log());
+}
+
+/// Nothing is created in a namespace that is leaving. `stop` ends every terminal before it
+/// answers, and a program that ignores `SIGHUP` holds that for the close rule's next step; a
+/// `create` from another connection in that time used to start a program the leaving then swept
+/// away with no `exit` to anyone. It answers `busy` from the moment the namespace starts leaving,
+/// and what was created before that ends like any terminal.
+#[test]
+fn a_create_while_the_namespace_is_leaving_is_refused() {
+    let mut d = Daemon::start_with(&["--idle-exit", "0", "--kill-term-after-ms", "1500"]);
+    let mut c = d.client();
+    // It ignores the hangup, and so does what it execs: the close rule's SIGTERM ends it, 1.5 s on.
+    create(&mut c, "stubborn", &["sh", "-c", "trap '' HUP; echo deaf; exec sleep 100"], 40, 5);
+    let until = Instant::now() + Duration::from_secs(10);
+    while c.request::<ListReply>(Op::List).unwrap().terminals[0].seq == 0 {
+        assert!(Instant::now() < until, "the program never said it had set its trap");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut asker = d.client();
+    asker.send_request(Op::Stop).unwrap();
+    let asked = Instant::now();
+    let (mut made, mut refused) = (Vec::new(), Vec::new());
+    let end = loop {
+        let id = format!("late{}", made.len() + refused.len());
+        let req = Op::Create(Create {
+            id,
+            argv: Some(vec!["sleep".into(), "100".into()]),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        });
+        match c.request::<CreateReply>(req) {
+            // The stop had not been read yet: a terminal like any other, ended with the rest.
+            Ok(r) => made.push((r.pid, asked.elapsed())),
+            Err(e) if e.code() == Some(code::BUSY) => refused.push(e.to_string()),
+            // The namespace has gone. A request written into a closed socket fails as a write:
+            // what the daemon said last is still there to read.
+            Err(e) if e.code().is_none() => {
+                break loop {
+                    if let Err(e) = c.next_frame() {
+                        break e;
+                    }
+                };
+            }
+            Err(e) => break e,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(end.code(), Some(code::EXITING), "the connection ended with {end:?}");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(1000),
+        "the stubborn program held the stop: {:?}",
+        asked.elapsed()
+    );
+    assert!(
+        refused.len() >= 3 && refused[0].contains("leaving"),
+        "creates while the terminals were being ended: {} refused, {} made ({made:?})",
+        refused.len(),
+        made.len()
+    );
+    // What was made was made before the stop was read, not during it.
+    assert!(made.iter().all(|(_, at)| *at < Duration::from_millis(500)), "{made:?}");
+    let reply = asker.read_frame().expect("the asker's reply");
+    assert_eq!(reply.ty, ty::REPLY, "the asker's stop was answered");
+    d.stop();
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(made.iter().all(|(p, _)| !alive(*p)), "a program outlived the namespace: {made:?}");
+}
+
+/// A resize reads what the program wrote before it, and no more than a bound. The bytes waiting
+/// in the PTY were written at the old size, so a resize reads them first (`resize`, PROTOCOL.md);
+/// it used to read until the PTY was empty, which a program that writes as fast as it is read
+/// never lets happen: on a `yes`, one resize read 4 MB ahead of itself and answered 72 ms late,
+/// another 0 bytes, by how the two were scheduled, and nothing ended it but the program falling
+/// behind. Here a wedged owner holds a `yes` still, so where the terminal stood is known; a
+/// second connection takes it with a new size, and the `size` event's `seq` says how far the
+/// take read first. Several rounds: the old loop overshot in some and not in others.
+#[test]
+fn a_resize_reads_a_bounded_amount_ahead_of_itself() {
+    // What the daemon reads ahead at most (owner.rs, PRE_RESIZE_MAX), and one read more.
+    const BOUND: u64 = 256 * 1024 + 64 * 1024;
+    let d = Daemon::start();
+    let mut l = d.client();
+    let mut ahead = Vec::new();
+    for round in 0..8 {
+        let id = format!("y{round}");
+        let mut a = stalled_client(&d);
+        create(&mut a, &id, &["yes"], 80, 24);
+        let _: SubscribeReply = a.request(sub_req(&id, Mode::Raw, Role::Own, None, None)).unwrap();
+        // The owner reads nothing: termd stops reading the PTY, and `yes` blocks.
+        let mut seq_now = || {
+            let l: ListReply = l.request(Op::List).unwrap();
+            l.terminals.iter().find(|t| t.id == id).expect("the terminal").seq
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let s0 = seq_now();
+            std::thread::sleep(Duration::from_millis(250));
+            if seq_now() == s0 && s0 > 0 {
+                break;
+            }
+            assert!(Instant::now() < until, "the wedged owner never held the program back");
+        }
+        // Events only: the `size` event carries the seq the resize happened at.
+        let mut b = d.client();
+        let sb: SubscribeReply = b.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+        let _: TakeReply = b.request(Op::Take(Take { handle: sb.handle, cols: Some(100), rows: Some(30) })).unwrap();
+        let mut seen = Seen::default();
+        for f in b.take_backlog() {
+            seen.take(&f);
+        }
+        let size_at = |s: &Seen| {
+            s.events
+                .iter()
+                .find_map(|e| if let Event::Size { cols: 100, rows: 30, seq } = e { Some(*seq) } else { None })
+        };
+        read_until(&mut b, &mut seen, 10, |s| size_at(s).is_some());
+        ahead.push(size_at(&seen).unwrap() - sb.seq);
+        let _: Empty = l.request(Op::Kill(Kill { id: id.clone(), signal: None })).unwrap();
+    }
+    println!("bytes each take read before it resized: {ahead:?}");
+    assert!(ahead.iter().all(|n| *n <= BOUND), "a take read more than {BOUND} B ahead of its resize: {ahead:?}");
+    // And it did read ahead: the PTY held what `yes` had written when it was stopped.
+    assert!(ahead.iter().any(|n| *n > 0), "no take read the bytes waiting in the PTY: {ahead:?}");
+}
+
+/// A brain with no descriptor for another connection says so: `ERROR` `no_descriptors`, then the
+/// close. It used to say nothing: with its table full `accept` fails, and macOS then drops the
+/// connection (its client read end of file, as from a crash) while Linux leaves it waiting in the
+/// backlog (its client waited for a `WELCOME` that could not come). The brain keeps one
+/// descriptor spare, and gives up its slot for as long as a refusal takes.
+#[test]
+fn a_brain_with_no_descriptor_for_a_connection_says_so() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    let d = Daemon::start_cmd(&["--idle-exit", "0"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let brain = c.welcome.pid.unwrap();
+    create(&mut c, "kept", &["sleep", "100"], 80, 24);
+    // A connection, welcomed or not within two seconds (a daemon that says nothing is a timeout).
+    let attempt = || -> Result<Client, g3d::client::ClientError> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket)?;
+        // macOS refuses the option (EINVAL) on a socket its peer has already closed, which a
+        // refusal can have done by now; what the peer sent is still there to read, at once.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        Client::handshake(s, "filler")
+    };
+    let mut fill = Vec::new();
+    let refusal = loop {
+        match attempt() {
+            Ok(f) => fill.push(f),
+            Err(e) => break e,
+        }
+        assert!(fill.len() < HARD as usize, "{} connections under a hard limit of {HARD}", fill.len());
+    };
+    assert_eq!(refusal.code(), Some(code::NO_DESCRIPTORS), "the first one too many: {refusal:?}\n{}", d.log());
+    assert!(refusal.to_string().contains(&format!("open-file limit is {HARD}")), "{refusal}");
+    assert!(fill.len() > 8, "the brain was full after {} connections", fill.len());
+
+    // And every one after it, at once: none dropped, none left waiting, the spare back each time.
+    let mut slowest = Duration::ZERO;
+    for i in 0..100 {
+        let t = Instant::now();
+        let e = attempt().err().unwrap_or_else(|| panic!("connection {i} past the limit was welcomed"));
+        assert_eq!(e.code(), Some(code::NO_DESCRIPTORS), "connection {i} past the limit: {e:?}\n{}", d.log());
+        slowest = slowest.max(t.elapsed());
+    }
+    println!("{} connections fit; 100 more were each refused within {slowest:?}", fill.len());
+    assert!(slowest < Duration::from_secs(1), "a refusal took {slowest:?}");
+
+    // The brain is as it was, and says in its status document what it did.
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert_eq!((st.daemon.brain.pid, st.daemon.connections as usize), (brain, 1 + fill.len()));
+    let said = st.errors.iter().find(|e| e.code == code::NO_DESCRIPTORS).unwrap_or_else(|| panic!("{:?}", st.errors));
+    assert!(said.message.contains("refused"), "{said:?}");
+
+    // One connection closes, and the next is welcomed.
+    drop(fill.pop());
+    let until = Instant::now() + Duration::from_secs(5);
+    while attempt().is_err() {
+        assert!(Instant::now() < until, "no connection was welcomed once one had closed\n{}", d.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No refusal is lost while terminals save their screens. To refuse a connection the brain gives
+/// its spare descriptor up for two system calls; an owner thread making a screen's blob in that
+/// moment took it, `accept` failed, and on macOS the connection was dropped unanswered (7 to 9 of
+/// 4000, with eight terminals saving every 5 ms). The brain's own allocations now wait out those
+/// two calls. Every attempt here is answered: the refusal, or a `WELCOME` when a descriptor
+/// happened to be free.
+#[test]
+fn no_refusal_is_lost_while_terminals_save_their_screens() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 64;
+    const ATTEMPTS: u32 = 4000;
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "5"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    // Each prints every few milliseconds, so each has a screen to save at every interval.
+    for i in 0..6 {
+        create(&mut c, &format!("busy{i}"), &["sh", "-c", "while :; do echo tick; sleep 0.002; done"], 40, 5);
+    }
+    let attempt = || -> Result<Client, g3d::client::ClientError> {
+        let s = std::os::unix::net::UnixStream::connect(&d.socket)?;
+        // macOS refuses the option (EINVAL) on a socket its peer has already closed, which a
+        // refusal can have done by now; what the peer sent is still there to read, at once.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        Client::handshake(s, "filler")
+    };
+    // To the limit: idle connections until one is refused.
+    let mut fill = Vec::new();
+    loop {
+        match attempt() {
+            Ok(f) => fill.push(f),
+            Err(e) => {
+                assert_eq!(
+                    e.code(),
+                    Some(code::NO_DESCRIPTORS),
+                    "after {} connections: {e:?}\n{}",
+                    fill.len(),
+                    d.log()
+                );
+                break;
+            }
+        }
+        assert!(fill.len() < HARD as usize);
+    }
+    let (mut told, mut welcomed, mut lost) = (0u32, 0u32, Vec::new());
+    for _ in 0..ATTEMPTS {
+        match attempt() {
+            Ok(_) => welcomed += 1,
+            Err(e) if e.code() == Some(code::NO_DESCRIPTORS) => told += 1,
+            Err(e) => lost.push(e.to_string()),
+        }
+    }
+    println!("{ATTEMPTS} connections at the limit: {told} refused, {welcomed} welcomed, {} unanswered", lost.len());
+    assert!(
+        lost.is_empty(),
+        "{} of {ATTEMPTS} got no answer: {:?}\n{}",
+        lost.len(),
+        &lost[..lost.len().min(3)],
+        d.log()
+    );
+    assert!(told > ATTEMPTS / 20, "the brain was not at its limit: {told} refused, {welcomed} welcomed");
+}
+
+/// A namespace holds no more terminals than its next brain could take back. A brain that starts
+/// with a namespace's terminals holds more for each than one that has settled: the PTY, the two
+/// saved screens the holder hands over with it until its owner thread has restored from one, and
+/// that thread's wake (five descriptors where a settled terminal is three, on macOS; four where
+/// it is two, on Linux). A namespace grown to what a settled brain could hold did not come back
+/// from a crash or an upgrade: owner threads found no descriptor for their wakes and their
+/// programs were hung up. `create` now answers `too_many`, with the arithmetic, where the next
+/// start would stop fitting. Here the limit is lowered, terminals are made until one is refused,
+/// each is given its two saved screens, and the brain is killed: the next takes all of them back.
+#[test]
+fn a_namespace_holds_no_more_terminals_than_its_next_brain_can_take_back() {
+    use std::os::unix::process::CommandExt;
+    const HARD: libc::rlim_t = 96;
+    let per_terminal = if cfg!(target_os = "linux") { 4 } else { 5 };
+    let d = Daemon::start_cmd(&["--idle-exit", "0", "--snapshot-interval-ms", "200"], |cmd, _| {
+        // SAFETY: setrlimit between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let rl = libc::rlimit { rlim_cur: HARD, rlim_max: HARD };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    });
+    let mut c = d.client();
+    let instance = c.welcome.instance.clone().unwrap();
+    let brain = c.welcome.pid.unwrap();
+    let two_screens = |id: &str| {
+        Op::Create(Create {
+            id: id.into(),
+            argv: Some(["sh", "-c", TWO_SCREENS].map(String::from).to_vec()),
+            cols: 40,
+            rows: 5,
+            ..Default::default()
+        })
+    };
+    let (mut pids, mut handles) = (Vec::new(), Vec::new());
+    let refusal = loop {
+        let id = format!("t{}", pids.len());
+        match c.request::<CreateReply>(two_screens(&id)) {
+            Ok(r) => {
+                pids.push(r.pid);
+                let s: SubscribeReply = c.request(sub_req(&id, Mode::None, Role::Attach, None, None)).unwrap();
+                handles.push(s.handle);
+            }
+            Err(e) => break e,
+        }
+        assert!(pids.len() < HARD as usize, "{} terminals under a hard limit of {HARD}", pids.len());
+    };
+    let most = pids.len();
+    println!("under a limit of {HARD}: {most} terminals, then: {refusal}");
+    assert_eq!(refusal.code(), Some(code::TOO_MANY), "{refusal}\n{}", d.log());
+    let said = refusal.to_string();
+    for part in [
+        format!("holds {most} terminal(s) and can hold {most}"),
+        format!("needs {per_terminal} descriptors for each"),
+        format!("open-file limit is {HARD}"),
+    ] {
+        assert!(said.contains(&part), "the refusal has the arithmetic ({part:?}): {said}");
+    }
+    // Refused by count, not by running out: the brain had descriptors to spare for more.
+    assert!(most as u64 * per_terminal < HARD && most >= 8, "{most} terminals");
+    let st = c.request::<StatusReply>(Op::Status).unwrap().status;
+    assert!(st.errors.iter().any(|e| e.code == code::TOO_MANY), "{:?}", st.errors);
+
+    two_saved_screens_each(&d, &mut c, &handles);
+
+    // The next brain takes every one of them back: none hung up for want of a descriptor.
+    unsafe { libc::kill(brain as i32, libc::SIGKILL) };
+    let mut c = d.reconnect(&instance);
+    assert_eq!(c.welcome.generation, Some(2), "one restart, not a string of failed ones\n{}", d.log());
+    let l: ListReply = c.request(Op::List).unwrap();
+    assert_eq!(l.terminals.len(), most, "every terminal came to the next brain\n{}", d.log());
+    let alive = |p: u32| unsafe { libc::kill(p as i32, 0) } == 0;
+    assert!(pids.iter().all(|p| alive(*p)), "a program was ended by the restart\n{}", d.log());
+    let log = d.log();
+    assert!(!log.contains("could not be restored") && !log.contains("hanging up"), "{log}");
+    // And it holds the line too: one more is still one too many, and one fewer makes room for one.
+    let again = c.request::<CreateReply>(two_screens("one-more")).expect_err("one more than the next start can take");
+    assert_eq!(again.code(), Some(code::TOO_MANY), "{again}");
+    let _: Empty = c.request(Op::Kill(Kill { id: "t0".into(), signal: None })).unwrap();
+    let _: CreateReply = c.request(two_screens("in-its-place")).expect("a terminal in the place of the one that ended");
 }

@@ -26,7 +26,7 @@ use rustix::process::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -38,6 +38,8 @@ use tokio::sync::oneshot;
 pub type ConnId = u64;
 
 const READ_CHUNK: usize = 64 * 1024;
+/// The most a resize reads ahead of itself (`set_size`): what a PTY can hold several times over.
+const PRE_RESIZE_MAX: u64 = 256 * 1024;
 
 /// The ioctl that says how many bytes a read of a PTY master would take now. Linux answers
 /// `FIONREAD` on the master. macOS answers it with 0 whatever is queued (measured), which made
@@ -62,6 +64,11 @@ pub const TEST_WEDGE_INPUT: &[u8] = b"\x00g3d-termd-test-wedge\x00";
 /// its program.
 #[cfg(feature = "test-hooks")]
 pub const TEST_NO_OWNER_ID: &str = "g3d-termd-test-no-owner";
+/// With test hooks on, a terminal of this id is asked of the holder while every descriptor this
+/// brain may have is taken, so the PTY the holder hands back has no slot to land in: the kernel
+/// closes it as the brain reads the answer.
+#[cfg(feature = "test-hooks")]
+pub const TEST_FULL_TABLE_ID: &str = "g3d-termd-test-full-table";
 /// With test hooks on, a resize to this size fails as one the emulator could not allocate
 /// would (libghostty refuses no size a request can ask for but by running out of memory).
 #[cfg(feature = "test-hooks")]
@@ -245,6 +252,12 @@ pub enum TermOp {
     Detach,
     /// The holder reaped the program.
     Exited(Exit),
+    /// (hold 2.3) The holder's word on a screen this thread sent it to save at `seq`: kept, or
+    /// lost for want of a descriptor.
+    Saved {
+        seq: u64,
+        kept: bool,
+    },
     /// An upgrade's cut: stop reading the PTY and hand the terminal over in a blob, made a
     /// libghostty snapshot when the candidate's engine is ours, else a VT repaint.
     Cut {
@@ -411,11 +424,18 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
     };
     let req = json!({"id": spec.id, "path": plan.path, "argv": plan.argv, "env": plan.env, "cwd": plan.cwd,
         "cols": spec.cols, "rows": spec.rows, "meta": meta});
-    let (handle, slot, pid, master) = reg
-        .hold
-        .spawn(req)
-        .await
-        .map_err(|e| WireError::new(code::SPAWN_FAILED, format!("start {:?}: {e}", plan.shown)))?;
+    #[cfg(feature = "test-hooks")]
+    let full_table: Vec<rustix::fd::OwnedFd> = if reg.cfg.test_hooks && spec.id == TEST_FULL_TABLE_ID {
+        use rustix::fs::{Mode, OFlags, open};
+        std::iter::from_fn(|| open("/dev/null", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    let spawned = reg.hold.spawn(req).await;
+    #[cfg(feature = "test-hooks")]
+    drop(full_table);
+    let (handle, slot, pid, master) =
+        spawned.map_err(|e| WireError::new(code::SPAWN_FAILED, format!("start {:?}: {e}", plan.shown)))?;
     reg.marks.set(slot, 0);
     let held = Held {
         handle,
@@ -441,7 +461,7 @@ pub async fn create(reg: &Arc<Registry>, spec: CreateSpec) -> Result<(Arc<TermRe
 /// terminal's id, how it came back and its unseen byte count.
 pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResult)> {
     let mut waits = Vec::new();
-    for h in held {
+    for mut h in held {
         let id = h.id.clone();
         let meta: Meta = match serde_json::from_value(h.meta.clone()) {
             Ok(m) => m,
@@ -452,10 +472,10 @@ pub fn restore(reg: &Arc<Registry>, held: Vec<Held>) -> Vec<(String, RestoreResu
             }
         };
         let exit = h.exit;
-        let blobs = h.blobs.iter().map(|b| b.try_clone().expect("dup")).collect();
-        let init = Init::Restore { blobs, exit };
-        let held = Held { blobs: vec![], ..h };
-        match start_owner(reg, held, meta, init, true) {
+        // Moved, not duplicated: a brain restoring many terminals near its open-file limit has
+        // no descriptors to spend on second copies of their saved screens.
+        let init = Init::Restore { blobs: std::mem::take(&mut h.blobs), exit };
+        match start_owner(reg, h, meta, init, true) {
             Ok((_, rx)) => waits.push((id, rx)),
             Err(e) => waits.push((id, {
                 let (tx, rx) = oneshot::channel();
@@ -495,7 +515,10 @@ fn start_owner(
         hang_up(reg, handle);
         WireError::new(code::SPAWN_FAILED, format!("{what}: {e}; its program was hung up"))
     };
-    let wake = Wake::new();
+    let wake = {
+        let _allocating = crate::fds::allocating();
+        Wake::new()
+    };
     #[cfg(feature = "test-hooks")]
     let wake =
         if reg.cfg.test_hooks && id == TEST_NO_OWNER_ID { Err(std::io::Error::other("test hook")) } else { wake };
@@ -614,6 +637,12 @@ struct Owner {
     /// The `seq` of the newest snapshot handed to the holder, and when.
     snap_seq: u64,
     last_snap: Instant,
+    /// The `seq` of the newest one the holder is known to keep (`u64::MAX`: none yet): where a
+    /// crash now would bring the terminal back to, and the status document's `saved_seq`.
+    kept_seq: u64,
+    /// Screens sent to a holder that says what became of each (hold 2.3) and has not yet:
+    /// `(seq, bytes)`.
+    unconfirmed: VecDeque<(u64, u64)>,
     /// An upgrade's cut: the PTY is not read and nothing changes until `Resume`.
     cut: bool,
     /// `kill` was asked at this time; `finish` follows the holder's `exited`.
@@ -921,6 +950,8 @@ impl Owner {
             // later crash restores the same stale snapshot and reports the same loss again.
             snap_seq: if fresh || restored == Restored::Exact { seq } else { u64::MAX },
             last_snap: Instant::now(),
+            kept_seq: if fresh || restored == Restored::Exact { seq } else { u64::MAX },
+            unconfirmed: VecDeque::new(),
             cut: false,
             killing: None,
             kill_replies: Vec::new(),
@@ -936,7 +967,7 @@ impl Owner {
         {
             let st = &o.tref.stats;
             st.snapshot_bytes.store(snap_sizes.iter().sum(), SeqCst);
-            st.saved_seq.store(o.snap_seq, SeqCst);
+            st.saved_seq.store(o.kept_seq, SeqCst);
             let mut slow = st.slow.lock().unwrap();
             slow.pwd.clone_from(&o.pwd);
             slow.unseen = unseen;
@@ -982,15 +1013,52 @@ impl Owner {
         let input = if handoff { self.input.as_slice() } else { &[] };
         let fd = blob::write(kind, handoff, self.seq, &self.reg.cfg.engine, &self.tref.id, &raw, input)
             .map_err(|e| format!("blob: {e}"))?;
-        self.snap_sizes = [fd_len(&fd), self.snap_sizes[0]];
-        self.tref.stats.snapshot_bytes.store(self.snap_sizes.iter().sum(), SeqCst);
+        let size = fd_len(&fd);
         self.reg
             .hold
             .send(&json!({"m": "snapshot", "handle": self.tref.handle, "seq": self.seq, "handoff": handoff}), &[fd]);
         self.snap_seq = self.seq;
-        self.tref.stats.saved_seq.store(self.snap_seq, SeqCst);
         self.last_snap = Instant::now();
+        if self.reg.hold.confirms_saves() {
+            // The holder says what became of it (`Saved`); until then the terminal is saved
+            // where it was. A holder with no descriptor to spare keeps the screen it had.
+            self.unconfirmed.push_back((self.seq, size));
+        } else {
+            self.saved(self.seq, size);
+        }
         Ok(())
+    }
+
+    /// The holder keeps the screen saved at `seq`: a crash now restores the terminal there.
+    fn saved(&mut self, seq: u64, size: u64) {
+        self.snap_sizes = [size, self.snap_sizes[0]];
+        self.tref.stats.snapshot_bytes.store(self.snap_sizes.iter().sum(), SeqCst);
+        self.kept_seq = seq;
+        self.tref.stats.saved_seq.store(seq, SeqCst);
+    }
+
+    /// The holder's word on the screen sent at `seq` (hold 2.3).
+    fn confirmed(&mut self, seq: u64, kept: bool) {
+        let Some(at) = self.unconfirmed.iter().position(|(s, _)| *s == seq) else { return };
+        let (_, size) = self.unconfirmed.remove(at).expect("in range");
+        if kept {
+            return self.saved(seq, size);
+        }
+        // Not saved: this seq is due again at the next interval, and the status document goes on
+        // saying where a crash would really restore to.
+        if self.snap_seq == seq {
+            self.snap_seq = self.kept_seq;
+        }
+        let was = match self.kept_seq {
+            u64::MAX => "it has none of this terminal's".to_owned(),
+            k => format!("it keeps the one at seq {k}"),
+        };
+        let message = format!(
+            "its screen at seq {seq} could not be saved: the holder has no descriptor left for it ({was}); \
+             a crash now restores from there"
+        );
+        crate::log(&format!("terminal {}: {message}", self.tref.id));
+        self.reg.errors.record("unsaved", Some(&self.tref.id), message);
     }
 
     fn cols_rows(&self) -> (u16, u16) {
@@ -1479,8 +1547,14 @@ impl Owner {
             s.flow == Flow::Block && s.shared.paused.load(SeqCst)
         });
         if !self.eof && !self.cut && self.master.is_some() && !held_back {
+            // Until the PTY is empty, or a bound: a program that writes as fast as it is read
+            // never leaves it empty, and has no last old-size byte to wait for. Without the
+            // bound this loop ran for as long as such a program kept up (a `yes`: 22 MB into one
+            // take), every byte of it queued for subscribers whatever their limits, and no other
+            // request of the terminal's served meanwhile.
             let mut buf = vec![0u8; READ_CHUNK];
-            while self.read_once(&mut buf) == Some(true) {}
+            let until = self.seq + PRE_RESIZE_MAX;
+            while self.seq < until && self.read_once(&mut buf) == Some(true) {}
         }
         let sb_before = self.term.scrollback_rows().unwrap_or(0);
         let alt = self.modes.alt;
@@ -1852,6 +1926,10 @@ impl Owner {
                 if self.exit.is_none() {
                     self.exit = Some(e);
                 }
+                true
+            }
+            TermOp::Saved { seq, kept } => {
+                self.confirmed(seq, kept);
                 true
             }
             TermOp::Cut { snapshot } => {
@@ -2289,7 +2367,12 @@ impl Owner {
     fn refuse(&self, cmd: Cmd) {
         if !matches!(
             cmd.op,
-            TermOp::Detach | TermOp::Input(_) | TermOp::Exited(_) | TermOp::Resume | TermOp::Cut { .. }
+            TermOp::Detach
+                | TermOp::Input(_)
+                | TermOp::Exited(_)
+                | TermOp::Saved { .. }
+                | TermOp::Resume
+                | TermOp::Cut { .. }
         ) && !matches!(cmd.op, TermOp::Kill { reply: false, .. })
         {
             reply_err(&cmd.out, cmd.req, code::NO_TERMINAL, format!("terminal {} is gone", self.tref.id));

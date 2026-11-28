@@ -330,13 +330,21 @@ mod tests {
                 libc::sigprocmask(libc::SIG_BLOCK, &block, std::ptr::null_mut());
 
                 super::reset_signals_for_test();
+                // glibc adds SA_RESTORER (its own return trampoline) to whatever it installs on
+                // x86, so a disposition just set to "default, no flags" reads back with that one
+                // flag there (measured: 0x4000000 on Linux x86_64, glibc 2.44; 0 before the
+                // call). It is none of the caller's, and `execve` clears every signal's flags.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const LIBC_OWN: libc::c_int = 0x0400_0000;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const LIBC_OWN: libc::c_int = 0;
                 for sig in 1..super::max_sig_for_test() {
                     if sig == libc::SIGKILL || sig == libc::SIGSTOP {
                         continue;
                     }
                     let mut sa: libc::sigaction = std::mem::zeroed();
                     if libc::sigaction(sig, std::ptr::null(), &mut sa) == 0
-                        && (sa.sa_sigaction != libc::SIG_DFL || sa.sa_flags != 0)
+                        && (sa.sa_sigaction != libc::SIG_DFL || sa.sa_flags & !LIBC_OWN != 0)
                     {
                         libc::_exit(sig);
                     }

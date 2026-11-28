@@ -496,7 +496,8 @@ Build with `CARGO_BUILD_JOBS=8`, with target dirs in scratch. Heavy runs follow 
   - **`make all`:**
     - linux amd64 natively, linux arm64 via cargo-zigbuild (rusqlite's C included, proven in S1);
     - `x86_64-pc-windows-gnu` relay, with no terminals;
-    - darwin built on the Mac (TODO, as in DESIGN.md).
+    - darwin built on a Mac of the target's architecture (arm64 is done; amd64 is the open one,
+      DESIGN.md "Build and vendoring").
   - **Dev loop:** `tools/dev.sh relay` builds with cargo.
   - **Docs:** CLAUDE.md (the cli/ tree, "Go single binary", deployment), CHECKS.md (`go test` →
     `cargo test`), README / RELEASE_NOTES mentions; `.gitignore` (`cli/` entries →

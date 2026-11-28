@@ -2,16 +2,13 @@
 //! hands this brain the listening socket, the `seq_marks` page and every terminal, then a reader
 //! thread that routes the holder's messages, and the requests the brain sends it.
 
-use g3d_hold::link::{self, Fill, Reader};
+use g3d_hold::link::{self, Fill, Msg, Reader};
 use rustix::fd::{AsFd, FromRawFd, OwnedFd};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
-
-/// One hold-link message and the fds that came with it.
-type Msg = (Value, Vec<OwnedFd>);
 
 /// What the holder said at `welcome`.
 pub struct Welcome {
@@ -94,6 +91,16 @@ impl Exit {
     }
 }
 
+/// What the holder says of one terminal, for its owner thread.
+#[derive(Clone, Copy, Debug)]
+pub enum Told {
+    /// It reaped the program.
+    Exited(Exit),
+    /// (hold 2.3) What became of the screen sent to be saved at `seq`: kept, or lost because the
+    /// holder had no descriptor for it.
+    Saved { seq: u64, kept: bool },
+}
+
 /// Messages the server acts on: `candidate`, `upgrade_abort`, `commit`, `shutdown`.
 pub type Ctl = mpsc::UnboundedReceiver<Value>;
 
@@ -167,8 +174,13 @@ fn holder_gone() -> ! {
     std::process::exit(1);
 }
 
-/// Blocks until the next message (startup only, before the reader thread exists).
-fn recv(sock: &OwnedFd, rd: &mut Reader) -> (Value, Vec<OwnedFd>) {
+/// This process's open-file limit, for a message about running into it.
+fn nofile() -> u64 {
+    g3d_hold::open_file_limit()
+}
+
+/// Blocks until the next message.
+fn recv(sock: &OwnedFd, rd: &mut Reader) -> Msg {
     loop {
         match rd.next_msg() {
             Ok(Some(m)) => return m,
@@ -195,7 +207,20 @@ pub fn start(fd: i32, engine: &str) -> Start {
         fail(e);
     }
     let mut rd = Reader::default();
-    let (w, fds) = recv(&sock, &mut rd);
+    // What the holder hands a starting brain can't be done without: a brain with no room for it
+    // in its descriptor table says so and leaves, and the holder's count of failed starts and
+    // its `brain_failed` take it from there.
+    let whole = |m: Msg| {
+        if m.lost_fds {
+            fail(format!(
+                "no descriptor left for what the holder hands a brain with {:?} (open files: limit {})",
+                link::name(&m.body),
+                nofile()
+            ));
+        }
+        (m.body, m.fds)
+    };
+    let (w, fds) = whole(recv(&sock, &mut rd));
     if link::name(&w) != "welcome" || fds.len() != 2 {
         fail(format!("expected welcome with 2 fds, got {:?} with {}", link::name(&w), fds.len()));
     }
@@ -235,7 +260,7 @@ pub fn start(fd: i32, engine: &str) -> Start {
         .unwrap_or_else(|e| fail(format!("seq_marks: {e}")));
     let mut terms = Vec::new();
     loop {
-        let (m, fds) = recv(&sock, &mut rd);
+        let (m, fds) = whole(recv(&sock, &mut rd));
         match link::name(&m) {
             "term" => {
                 let mut fds = fds.into_iter();
@@ -278,7 +303,7 @@ impl Start {
     /// `exited` on through `exited`, then starts the reader thread.
     pub fn wait_go(&mut self, exited: &dyn Fn(u32, Exit)) {
         loop {
-            let (m, _fds) = recv(&self.hold.sock, &mut self.reader);
+            let m = recv(&self.hold.sock, &mut self.reader).body;
             match link::name(&m) {
                 "go" => break,
                 "exited" => exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(&m)),
@@ -292,26 +317,35 @@ impl Start {
     }
 
     /// Starts the thread that routes the holder's messages for the brain's life.
-    pub fn spawn_reader(self, exited: Box<dyn Fn(u32, Exit) + Send>) -> (Arc<Hold>, Ctl) {
+    pub fn spawn_reader(self, told: Box<dyn Fn(u32, Told) + Send>) -> (Arc<Hold>, Ctl) {
         let Start { hold, ctl, mut reader, ctl_tx, .. } = self;
         let h = hold.clone();
         std::thread::Builder::new()
             .name("hold-link".into())
             .spawn(move || {
                 loop {
-                    let (m, fds) = recv(&h.sock, &mut reader);
-                    match link::name(&m) {
+                    let msg = recv(&h.sock, &mut reader);
+                    let m = &msg.body;
+                    match link::name(m) {
                         "spawned" => {
                             let req = m.get("req").and_then(Value::as_u64).unwrap_or(0);
                             if let Some(tx) = h.pending.lock().unwrap().remove(&req) {
-                                let _ = tx.send((m, fds));
+                                let _ = tx.send(msg);
                             }
                         }
-                        "exited" => {
-                            exited(m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32, Exit::from_msg(&m))
-                        }
+                        "exited" => told(
+                            m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
+                            Told::Exited(Exit::from_msg(m)),
+                        ),
+                        name @ ("snapshot_kept" | "snapshot_lost") => told(
+                            m.get("handle").and_then(Value::as_u64).unwrap_or(0) as u32,
+                            Told::Saved {
+                                seq: m.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                                kept: name == "snapshot_kept",
+                            },
+                        ),
                         _ => {
-                            let _ = ctl_tx.send(m);
+                            let _ = ctl_tx.send(msg.body);
                         }
                     }
                 }
@@ -322,6 +356,13 @@ impl Start {
 }
 
 impl Hold {
+    /// Whether this holder says what became of each screen sent to it to save (hold 2.3:
+    /// `snapshot_kept`, `snapshot_lost`). An older one says nothing, and a screen sent is taken
+    /// as saved.
+    pub fn confirms_saves(&self) -> bool {
+        self.welcome.hold >= [2, 3]
+    }
+
     /// Sends a message. A failed send means the holder is gone, and with it every shell: the
     /// brain has nothing left to serve.
     pub fn send(&self, msg: &Value, fds: &[OwnedFd]) {
@@ -340,12 +381,35 @@ impl Hold {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(n, tx);
         self.send(&req, &[]);
-        let (m, fds) = rx.await.map_err(|_| "the holder did not answer".to_owned())?;
+        let Msg { body: m, fds, lost_fds } = rx.await.map_err(|_| "the holder did not answer".to_owned())?;
         if let Some(e) = m.get("error").and_then(Value::as_str) {
             return Err(e.to_owned());
         }
         let u = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
-        let master = fds.into_iter().next().ok_or("spawned without a master fd")?;
+        let Some(master) = fds.into_iter().next() else {
+            // The holder started the program and holds it, and this brain has no PTY to serve it
+            // through: it ends here, before anyone was told of a terminal.
+            self.unowned(&m);
+            return Err(if lost_fds {
+                format!(
+                    "termd's engine has no descriptor left for the terminal's PTY (open files: limit {}); \
+                     its program was hung up",
+                    nofile()
+                )
+            } else {
+                "the holder sent no PTY; its program was hung up".to_owned()
+            });
+        };
         Ok((u("handle"), u("slot"), u("pid"), master))
+    }
+
+    /// Ends the program of a `spawned` that came without its PTY: hung up, and the holder's hold
+    /// on it released. Left held it would run on in no list and come back as a terminal nobody
+    /// created at the next brain's start.
+    fn unowned(&self, spawned: &Value) {
+        let Some(handle) = spawned.get("handle").and_then(Value::as_u64) else { return };
+        crate::log(&format!("terminal handle {handle}: its PTY did not arrive; hanging up its program"));
+        self.send(&json!({"m": "kill", "handle": handle, "signal": libc::SIGHUP}), &[]);
+        self.send(&json!({"m": "release", "handle": handle}), &[]);
     }
 }

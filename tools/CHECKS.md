@@ -945,7 +945,8 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   repaint, the state), two stalled clients beside a BEL+title flood (daemon RSS bounded, the
   terminal keeps its pace), `take` freeing a wedged blocking owner (and the frame order of `take`
   and subscribe-as-own; a `take` with a size from one reading the old size's bytes before the
-  `size` event), a late subscriber told `modes` and the title, a blocking owner and
+  `size` event, and no more than 256 KiB of them when the program is a `yes`: eight takes, each
+  measured from where the wedged terminal stood), a late subscriber told `modes` and the title, a blocking owner and
   a 4-terminal `seq 1 300000` flood with no seq gaps under an RSS ceiling (the brain's), a
   HUP-ignoring child, a panicking owner thread, the namespace lock, idle exit (also with an
   unwritable log), stop, a daemonized
@@ -954,9 +955,23 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   and subscribe-as-own with nothing changed, `resize`'s frames ahead of its reply, a bell before
   the first subscriber not kept for it, a daemon started at a low open-file limit holding more
   terminals than that limit (the holder and the brain each logging the raise, a program keeping
-  the starter's limit), a `create` that fails after its program started leaving no program, a
+  the starter's limit), a `create` that fails after its program started leaving no program, a brain
+  at a lowered hard open-file limit refusing a `create` at each distance from it (no descriptor for
+  the PTY the holder hands back, then none for the owner's wake) with the same brain serving and no
+  program left (the hold link's own reader in a full table: `g3d-hold`'s `link::tests`, in a child
+  process; the same module fuzzes the reader with seeded streams of lying headers and noise: an
+  error or a message, never a panic), a holder past half a lowered open-file limit (thirty
+  terminals, two saved screens each) handing them all to the brain after a SIGKILLed one, a brain
+  at its limit answering a hundred connections `ERROR` `no_descriptors` (none dropped, none left
+  waiting) and four thousand more while six terminals save a screen every 5 ms, a namespace under
+  a limit of 96 refused its sixteenth terminal `too_many` with the arithmetic and all fifteen
+  taken back by the brain after a SIGKILLed one, a
   namespace that leaves (`stop`, `SIGTERM`) telling every connection `ERROR` `exiting` and a status
-  follower in its last document, input
+  follower in its last document, each saying which it was (`daemon.exit_reason`, the same word in
+  the `ERROR`'s message), `stop` telling them as its reply goes out (the best of three runs under
+  100 ms: a sleep's 200 ms fails all three) and an asker that follows hearing it in its last
+  document, a `create` refused `busy` for as long as a `stop` is ending a program that ignores
+  `SIGHUP`, input
   refused `input_full` (a `key` in its reply, an `INPUT` by its event) never counted in `in_bps`; the holder and
   brain (`tests/restart.rs`): a brain SIGKILLed under a flood (shells and handles kept, a quiet
   screen back exactly, the flood's history whole up to the snapshot and from the high-water mark,
@@ -1007,8 +1022,12 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   `g3d-wire`; `status_follow`'s throttling — at once, then on change no sooner than the interval,
   quiet between keepalives, every interval while output flows, a rate crossing zero, one burst of
   output one change (not a window of them); a status-only follower doesn't hold an idle daemon and
-  gets its `exiting` document, by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
-  crash and an upgrade counted in the next brain's document);
+  gets its `exiting` document (`exit_reason` `idle`; an ordinary document has no such key), by which time the socket is gone and a new daemon can take the name; `stop`'s last document; a
+  crash and an upgrade counted in the next brain's document; no document sent for gauges alone
+  (six bursts of fifty lines, every document differing from the one before it in more than the
+  sampled numbers); `saved_seq` staying at the screen the
+  holder keeps while a test hook leaves the holder no descriptor for a newer one, an `unsaved`
+  error naming the terminal, and a crash then losing exactly `seq − saved_seq`);
   keys and paste (`src/keys.rs` unit tests and `tests/keys.rs`: a program that sets a keyboard or
   paste mode and prints what it reads in hex gets Shift+Enter as `CSI 13;2u` under Kitty flags and
   `\r` without (xterm's legacy chords: Ctrl+Enter `\r`, Ctrl+Shift+A `0x01`, Ctrl+Backspace `^W`;
@@ -1073,7 +1092,9 @@ PRIVATE relay (`--relay`), never the one a person's display is on.
   keeps U+FFFD where xterm drops the bytes).
 - Go: `cd cli && go test ./...` runs the relay's termd client against a private daemon (it needs
   `cargo build -p g3d-termd`, or `G3D_TERMD_BIN`; `G3D_TEST_RUN_DIR` keeps its sockets out of the
-  system temp dir): the holder's death is loud, a brain restart is ridden, and the relay's status
+  system temp dir; and a checkout that is not itself under `/tmp`: the relay's file sandbox always
+  allows `/tmp`, so four of `fs_test.go`'s tests, which need a directory outside the allowed
+  roots, fail in a clone made there, as they did in this round's first Linux run): the holder's death is loud, a brain restart is ridden, and the relay's status
   connection (`TestTermdStatus*`) reads every state from its side of the socket (absent, ok,
   restarting across a crash, unreachable past the grace with the holder stopped, ok again with the
   orphans re-adopted, absent after `stop`, lost when the holder dies) and its display plane keeps

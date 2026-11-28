@@ -73,6 +73,7 @@ pub fn write(
     head.extend_from_slice(&(engine.len() as u16).to_le_bytes());
     head.extend_from_slice(&(id.len() as u16).to_le_bytes());
     head.extend_from_slice(&body);
+    let _allocating = crate::fds::allocating();
     let fd = g3d_hold::shm::create_from(&format!("g3d-termd blob {id}"), &head)?;
     Ok(fd)
 }

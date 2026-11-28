@@ -19,8 +19,10 @@ the features of the same names, the `unsafe_paste` code). What is marked **(1.3)
 pointer events (`mouse` and the feature of the same name). What is marked **(1.5)** is new in 1.5:
 a paste of any size, streamed in chunks (`paste`'s `more`, the feature `paste_stream`), process
 trees (what a `kill` ends and the status document reports), and `upgrade`'s `holder`. What is
-marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`). The
-daemon on branch `termd` speaks all of 1.6 and announces `proto` `[1, 6]`.
+marked **(1.6)** is new in 1.6: a namespace that leaves on purpose says so (`ERROR` `exiting`) and
+why (`daemon.exit_reason`), and a daemon at its open-file limit says so (`ERROR`
+`no_descriptors`, the `too_many` code). The daemon on branch `termd` speaks all of 1.6 and
+announces `proto` `[1, 6]`.
 
 ## At a glance
 
@@ -246,8 +248,9 @@ Error codes, the same for every op:
 | `not_owner` | the op needs the `own` role |
 | `alt_screen` | `view` on a terminal showing its alternate screen, which has no scrollback |
 | `spawn_failed` | the program could not be started; `message` says why |
+| `too_many` | (1.6) `create`: the namespace holds as many terminals as the daemon could take back at its next start (after a crash, at an upgrade) within its open-file limit. `message` has the arithmetic: how many it holds and can hold, what each costs then, and the limit. A terminal that ends makes room for one; a higher limit (the daemon's hard `RLIMIT_NOFILE`) takes a new namespace |
 | `too_large` | a frame or a field exceeded a limit; or a size the emulator could not make room for (`resize`, and a `take` or a `subscribe` as `own` that sets one) |
-| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff) |
+| `busy` | (1.1) the op can't run now: another one of its kind is running (`upgrade`; (1.5) another writer's streaming `paste` into the same terminal), or an upgrade is handing the terminals over (`create`, `resize`, `kill`, and (1.2) `key` and `paste` and (1.4) `mouse`, during the handoff), or (1.6) the namespace is leaving (`create`: `ERROR` `exiting` follows on the connection, [A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `unsafe_paste` | (1.2) a `paste` whose text could run commands, sent without `allow_unsafe` ([`paste`](#paste-12)) |
 | `paste_timeout` | (1.5) a chunk of a streamed `paste` that termd ended because its writer sent no next chunk within the paste timeout ([`paste`](#paste-12)) |
 | `input_full` | (1.2) a `key` or (1.4) `mouse` whose bytes found no room in the program's input buffer (16 MiB by default): the program hasn't read its earlier input. Refused whole, nothing written. An `INPUT`, which has no reply, hears the same code in an `error` event ([Events](#events)) |
@@ -487,8 +490,11 @@ sends every subscriber of the terminal an `EVENT` `size` carrying that point's `
 When a primary-screen resize grows `cols` or `rows` while the terminal holds scrollback,
 each `mode: "raw"` subscriber also receives a live `REPAINT` right after `size` at that
 same `seq`, so viewers without scrollback get the history rows pulled back onto the
-screen. Every byte from that `seq` on was produced at the new size. A resize to the current
-size does nothing and sends no event.
+screen. Every byte from that `seq` on was produced at the new size: the daemon first reads what
+the program had already written (bytes waiting in the PTY were written at the old size), up to
+256 KiB. A program that writes as fast as it is read has no last old-size byte to wait for: for
+such a one the `seq` is where the resize landed, and bytes it wrote before it noticed the new
+size follow. A resize to the current size does nothing and sends no event.
 
 Frames: the `size` event (and that `REPAINT`) reach every subscriber, the owner too, before the
 owner's `REPLY`. When the reply comes, the resize is already in the owner's own stream, at its
@@ -787,8 +793,10 @@ client that wants liveness pings.
 `{"req": 12, "op": "stop"}` kills every terminal (as `kill` does) and exits the daemon
 after replying. Every shell in the namespace dies. It exists for tests and for ending a
 namespace on purpose; to replace the daemon, use [`upgrade`](#upgrade-11). (1.6) Every
-connection hears that the namespace left, the one that asked after its reply
-([A namespace that leaves](#a-namespace-that-leaves-16)).
+connection hears that the namespace left, the one that asked after its reply and the others as
+that reply goes out, not after it ([A namespace that leaves](#a-namespace-that-leaves-16)). The
+reply itself waits for the terminals to end: a program that ignores `SIGHUP` holds it for the
+close rule's steps ([`kill`](#kill)).
 
 ### `status` (1.1)
 
@@ -813,8 +821,8 @@ Reply: `{"req": 13, "ok": true, "status": {…}}`, the document below.
 `interval_ms` is clamped to 250–60000; default 1000; the daemon's settings may move all three),
 then sends an `EVENT` `status` on stream 0 at once, and again whenever the document has changed,
 no sooner than the interval after the previous one. Changes are any field except the sampled
-gauges (`at`, `rss`, `memory`, `snapshots.bytes`, a subscriber's `queued`, the `*_bps` rates, a
-terminal's `processes` and a leftover's `processes`), or
+gauges (`at`, `rss`, a terminal's `memory` and `scrollback_rows`, `snapshots.bytes`, a subscriber's
+`queued`, the `*_bps` rates, a terminal's `processes` and a leftover's `processes`), or
 a rate crossing zero; an interval in which any terminal produced output or took input counts as a
 change, so a moving rate stays current. A rate still decaying over its 5 s window after the bytes
 stopped is not a change until it reaches zero (one burst of output costs a document or two, not
@@ -824,8 +832,9 @@ ones: the next one replaces it. `status_follow` again changes the interval; `sta
 stops them; closing the connection does too. A connection that only follows status (and pings)
 doesn't keep an empty daemon alive ([Transport](#transport)): when the namespace leaves (idle
 exit, `stop`, the holder's `SIGTERM`), each follower gets a last document with `daemon.exiting:
-true` and no terminals, then the connection closes. That document is a follower's notice: it gets
-no `ERROR` `exiting` ([A namespace that leaves](#a-namespace-that-leaves-16)).
+true`, (1.6) `daemon.exit_reason` saying which of the three it was, and no terminals, then the
+connection closes. That document is a follower's notice: it gets no `ERROR` `exiting` ([A
+namespace that leaves](#a-namespace-that-leaves-16)).
 
 The document (the `EVENT` carries it with `"ev": "status"` added; numbers are integers, times are
 Unix epoch milliseconds, sizes are bytes):
@@ -874,6 +883,7 @@ Unix epoch milliseconds, sizes are bytes):
 | `version`, `engine`, `proto`, `ns`, `instance` | as in `WELCOME` |
 | `socket`, `log` | where the daemon listens and logs (absolute paths) |
 | `exiting` | `true` only in the last document a follower gets before the namespace leaves (idle exit, `stop`, the holder's `SIGTERM`); the connection then closes. The socket is already gone by then: a `connect` finds nothing (`ENOENT`), and a new daemon can take the name at once. An empty namespace leaving, not a failure |
+| `exit_reason` | (1.6) only with `exiting: true`, why the namespace leaves: `"stop"` (a client's `stop`), `"sigterm"` (`SIGTERM` to the holder) or `"idle"` (the idle exit). Absent from every other document, and from a daemon before this field: a client that finds `exiting` without it knows the namespace left on purpose and not which way ([A namespace that leaves](#a-namespace-that-leaves-16)) |
 | `started_at` | when the holder started: the namespace's age. Uptime is `at − started_at` |
 | `connections` | client connections open now, status followers included |
 | `holder` | `pid`, `version`, `hold` (the internal holder/brain protocol version), `rss` (absent when it can't be measured), (1.5) `upgrades` (times the holder has replaced itself in place with [`upgrade`](#upgrade-11)'s `holder`: the same `pid`, a new `version`) |
@@ -899,18 +909,20 @@ Each of `terminals` (one per live terminal; the count is the array's length):
 | `scrollback_rows`, `memory` | history rows held; the emulator's `resident` and `compressed` bytes |
 | `restored` | how this terminal came back at the current brain's start: `"exact"` (an upgrade's handoff, or a crash while it had been quiet since its last snapshot), `"snapshot"` (a crash, from a saved snapshot), `"blank"` (a crash with no usable snapshot: the program's own redraw is all there is), or absent (started under this brain). A terminal restored from a snapshot saves a new one at the next interval even while quiet, so a second crash restores it exact |
 | `unseen` | with `restored`: this terminal's output the previous brain read and never saved (0 when `exact`) |
-| `saved_seq` | (1.5) the `seq` a crash now would bring it back to: its newest crash-restore save's (a snapshot, every `snapshots.interval_ms` while its `seq` moves; an upgrade's handoff), so a crash now loses `seq − saved_seq`. A change like any other field: a follower hears the save. Absent while a terminal restored from a snapshot or blank waits for its first save |
+| `saved_seq` | (1.5) the `seq` a crash now would bring it back to: its newest crash-restore save's (a snapshot, every `snapshots.interval_ms` while its `seq` moves; an upgrade's handoff), so a crash now loses `seq − saved_seq`. A change like any other field: a follower hears the save. Absent while a terminal restored from a snapshot or blank waits for its first save. It is what the daemon's holder has confirmed it keeps: a save the holder had no descriptor for doesn't move it (the error `unsaved` says so), and the daemon tries again at the next interval |
 | `processes` | (1.5) how many processes its tree holds now (its program and everything it started); a gauge, like `memory` |
 | `paste` | (1.5) the paste streaming into it now, absent when none is: `conn` (its writer's connection), `since` (its first chunk), `written` (bytes of its text the program has been given), `idle_since` (when termd answered its last chunk and began waiting for the writer's next; absent while a chunk waits for room). An `idle_since` long ago is a writer gone quiet, which the paste timeout ends |
 | `subscribers` | one per subscription: `conn` (the connection's number in this daemon), `client` (its `HELLO` name), `pid` (the peer's, from its credentials), `role`, `mode`, `flow`, `queued` (bytes waiting to be written to it), `lagging` (dropping until it catches up), `lags` (resyncs so far), `view` (its `view` offset, 0 = live) |
 
 `errors`: the last 32 distinct errors (by `code` and terminal), newest first, each `code`,
 `message`, `first_at`, `at` (the latest), `count`, and `id` when it concerns one terminal. Codes are
-the request and event codes above (`spawn_failed`, `input_full`, `panic`) plus `lagged` (a lossy
+the request, event and connection codes above (`spawn_failed`, `too_many`, `input_full`, `panic`,
+and `no_descriptors` with how many connections were refused) plus `lagged` (a lossy
 subscriber fell behind and was resynced), `restore` (a terminal that could not come back),
 `upgrade_failed`, `brain_crash`, `brain_watchdog` and `brain_failed` (why this brain started, and
-that no brain ran for a while before it), and (1.5) `killed` (a close whose processes outlived
-`SIGHUP` and `SIGTERM`). The list is the
+that no brain ran for a while before it), (1.5) `killed` (a close whose processes outlived
+`SIGHUP` and `SIGTERM`), and (1.6) `unsaved` (a terminal's screen could not be saved for a crash:
+the daemon had no descriptor to keep it in; its `saved_seq` stays where it was). The list is the
 current brain's: a restart starts it over with the reason for the restart. They are for people;
 nothing depends on reading them.
 
@@ -1120,7 +1132,9 @@ the socket does not. A client that wants to ride a restart:
    namespace and every terminal in it are gone; so is `ECONNRESET` on a connection that raced in
    just as the namespace left (its socket is removed first, so this window is milliseconds). (1.6)
    A connection that ended with `ERROR` `exiting` needs no `connect` to learn it: the namespace
-   left on purpose ([below](#a-namespace-that-leaves-16)). `ERROR` `brain_failed` means the holder is alive
+   left on purpose ([below](#a-namespace-that-leaves-16)). (1.6) `ERROR` `no_descriptors` is
+   not a restart either: the daemon is serving, at its open-file limit, and could not take one
+   more connection; the terminals are where they were. `ERROR` `brain_failed` means the holder is alive
    (so are the programs, frozen once they fill their output buffers) but no brain is running; its
    `message` says why. It may arrive before your `HELLO` is read ([Handshake](#handshake)): read
    it even if writing `HELLO` failed, and don't count it as a dropped connection. Retry slowly
@@ -1144,13 +1158,28 @@ counts it (`unseen`, `restored`).
 ## A namespace that leaves (1.6)
 
 A namespace ends on purpose in three ways: `stop`, `SIGTERM` to its holder, and the idle exit
-([Transport](#transport)). Its terminals are ended first, so their subscribers get `exit` and
-`closed` as for any terminal. Then every connection is told and closed:
+([Transport](#transport)). From the moment it starts leaving it creates nothing: a `create`
+answers `busy` (one already running finishes first, and its terminal ends with the rest). Its
+terminals are ended next, so their subscribers get `exit` and `closed` as for any terminal; that
+takes as long as the slowest program takes to end by the close rule ([`kill`](#kill)). Then every
+connection is told and closed:
 
 - a connection that follows the status document gets its last document, `daemon.exiting: true`
-  ([`status_follow`](#status_follow-status_unfollow-11));
+  with `daemon.exit_reason` ([`status_follow`](#status_follow-status_unfollow-11));
 - every other connection gets `ERROR` `{"code": "exiting", "message": "…"}`, after everything
-  already on its way to it. The message names the cause (`stop`, `SIGTERM`, or the idle rule).
+  already on its way to it. The message names the same reason in parentheses: `the namespace is
+  leaving (stop): …`.
+
+The reason is one of three words, the same in both places:
+
+| `exit_reason` | the namespace left because |
+|---|---|
+| `"stop"` | a client asked ([`stop`](#stop)) |
+| `"sigterm"` | its holder was sent `SIGTERM` |
+| `"idle"` | the idle rule: no terminals, no leftovers and no connections but status followers for the idle time ([Transport](#transport)) |
+
+A client matches the word and treats one it doesn't know as "left on purpose": a later minor may
+add a reason.
 
 `exiting` means the opposite of `restart`: there is nothing to reconnect to. The socket is
 removed as the `ERROR` goes out (a `connect` a moment later finds `ENOENT`), every terminal has
@@ -1172,7 +1201,8 @@ the connection:
 | `auth` | the peer is another user |
 | `restart` | (1.1) the daemon's engine is being replaced on purpose; reconnect now ([Restarts](#restarts-11)) |
 | `brain_failed` | (1.1) the holder answered because no brain is running; `message` says why and where the log is |
-| `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `exiting` | (1.6) the namespace is leaving on purpose (`stop`, the holder's `SIGTERM`, idle exit; `message` names which, as `daemon.exit_reason` does): its terminals are ended and nothing will listen here; don't reconnect ([A namespace that leaves](#a-namespace-that-leaves-16)) |
+| `no_descriptors` | (1.6) the daemon is at its open-file limit and has no descriptor for this connection. It is sent at once, before `HELLO` is read (like `brain_failed`: read it even if writing `HELLO` failed), and nothing else changed: the daemon's terminals and its other connections go on. `message` has the limit and what holds it (connections, terminals). Try again later, with backoff: a connection or a terminal that closes frees one |
 
 Request-level failures are `REPLY` errors and the connection stays.
 
@@ -1360,9 +1390,16 @@ writes, and send keystrokes as `INPUT`.
 ## Versions
 
 - **1.6**: a namespace that leaves on purpose tells every connection: `ERROR` `exiting` to each
-  that doesn't follow the status document (a follower already had `daemon.exiting`). Additive: a
-  1.5 client reads an `ERROR` whose code it doesn't know and a closed connection, where it read a
-  closed connection before.
+  that doesn't follow the status document (a follower already had `daemon.exiting`), and both say
+  why: `daemon.exit_reason` (`"stop"`, `"sigterm"`, `"idle"`) in the follower's last document, the
+  same word in the `ERROR`'s message. A daemon at its open-file limit says so: `ERROR`
+  `no_descriptors` to a connection it has no descriptor for (it was dropped unanswered or left
+  waiting, by system), and `too_many` for a `create` past what its next start could take back
+  (such a namespace lost terminals at a restart). `create` answers `busy` in a namespace that is
+  leaving. The status document's `saved_seq` is what the daemon's holder has confirmed it keeps,
+  with the error `unsaved` when it could not. Additive: a 1.5 client reads an `ERROR` whose code
+  it doesn't know and a closed connection, where it read a closed connection before, and ignores
+  the new field; the new request codes are errors where there were other errors.
 - **1.5**: a paste of any size: `paste`'s `more`, the feature `paste_stream`; a `paste` waits for
   room in the program's input buffer instead of failing `input_full`, and its reply waits with it.
   Process trees: `kill` ends a terminal's whole tree by the close rule (`SIGHUP`, then `SIGTERM`,

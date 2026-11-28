@@ -3,7 +3,8 @@
 //! the upgrade handoff. No terminal state lives here (DESIGN.md, "Threading").
 
 use crate::env;
-use crate::hold::{self, Exit, Hold};
+use crate::fds;
+use crate::hold::{self, Hold, Told};
 use crate::out::ConnOut;
 use crate::owner::{self, Cmd, CreateSpec, Registry, Restored, TermOp, TermRef, reply_err, reply_ok};
 use crate::status::{self, Hub};
@@ -16,7 +17,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -59,6 +61,13 @@ pub struct Server {
     /// Connections that only follow status (and ping): they don't keep an empty daemon alive.
     passive: AtomicUsize,
     env: Arc<env::Policy>,
+    /// The namespace is leaving (`stop`, the holder's `SIGTERM`, the idle exit): `create` answers
+    /// `busy` from here on. Set under `create_lock`, so a create already running has its terminal
+    /// in the registry before the leaving ends every terminal.
+    leaving: AtomicBool,
+    /// The descriptors this brain holds that are no terminal's and no connection's, counted
+    /// once at its start: what the arithmetic of its limit starts from (`room_for_another`).
+    fd_base: u64,
 }
 
 impl Server {
@@ -68,21 +77,66 @@ impl Server {
     }
 
     fn status_doc(&self) -> Status {
-        self.hub.build(&self.reg, self.conns.load(SeqCst) as u64, self.env.status(), false)
+        self.hub.build(&self.reg, self.conns.load(SeqCst) as u64, self.env.status(), None)
+    }
+
+    /// The first step of leaving: no terminal is created from here on. A `create` that was
+    /// running finishes first, so the ending of every terminal that follows includes its own; one
+    /// that comes later is refused. Without it a create could land while the others were being
+    /// ended (as long as a program takes to die of the close rule) and start a program in a
+    /// namespace on its way out, whose subscribers would get no `exit`. `still`, checked with
+    /// creates held off, lets the idle exit change its mind: a terminal made since it looked.
+    /// Whether this brain is near its open-file limit, by arithmetic (no system call): what it
+    /// holds for its terminals and connections against the limit.
+    fn near_limit(&self) -> bool {
+        let held = self.fd_base + self.conns.load(SeqCst) as u64 + self.reg.len() as u64 * fds::TERMINAL;
+        fds::limit().saturating_sub(held) < fds::NEAR
+    }
+
+    /// Whether the namespace may grow by one terminal: `Err` says why not. A brain that starts
+    /// with a namespace's terminals (after a crash, at an upgrade) holds more for each than one
+    /// that has settled: its PTY, the two saved screens the holder hands over with it until its
+    /// owner thread has restored from one, and that thread's wake. A namespace grown to what a
+    /// settled brain can hold could not be taken back by the next one: owner threads found no
+    /// descriptor for their wakes and their programs were hung up, or the brain could not start
+    /// at all. So the count stops where the next start still fits.
+    fn room_for_another(&self) -> Result<(), String> {
+        let (limit, own, now) = (fds::limit(), self.fd_base + fds::START_RESERVE, self.reg.len() as u64);
+        if own + (now + 1) * fds::TERMINAL_AT_START <= limit {
+            return Ok(());
+        }
+        Err(format!(
+            "this namespace holds {now} terminal(s) and can hold {}: an engine that starts with them (after a \
+             crash, at an upgrade) needs {} descriptors for each while it takes them back (the PTY, two saved \
+             screens, its wake) and {own} for itself, and its open-file limit is {limit}",
+            limit.saturating_sub(own) / fds::TERMINAL_AT_START,
+            fds::TERMINAL_AT_START
+        ))
+    }
+
+    async fn stop_creating(&self, still: impl FnOnce() -> bool) -> bool {
+        let _g = self.create_lock.lock().await;
+        if !still() {
+            return false;
+        }
+        self.leaving.store(true, SeqCst);
+        true
     }
 }
 
 /// The `ERROR` a connection gets when the namespace leaves on purpose (protocol 1.6): it is told
-/// so, where a bare close would read like a crash until its reconnects found nothing.
-fn exiting(why: &str) -> Vec<u8> {
-    let message = format!("the namespace is leaving ({why}): its terminals are ended and nothing will listen here");
+/// so, where a bare close would read like a crash until its reconnects found nothing. `reason` is
+/// one of `exit_reason`'s values, the one the followers' last document carries.
+fn exiting(reason: &str) -> Vec<u8> {
+    let message = format!("the namespace is leaving ({reason}): its terminals are ended and nothing will listen here");
     frame::encode_json(ty::ERROR, 0, &WireError::new(code::EXITING, message))
 }
 
 /// Leaves: the holder gives the namespace's name up at once (the socket goes, the lock is
-/// released), every connection hears it (status followers in their last document, `exiting`;
-/// every other in an `ERROR` `exiting`), and the holder ends the rest once this brain has gone.
-async fn end_namespace(srv: &Server, why: &str) -> ! {
+/// released), every connection hears it and why (`reason`, one of `exit_reason`'s values: status
+/// followers in their last document, `exiting` and `exit_reason`; every other in an `ERROR`
+/// `exiting`), and the holder ends the rest once this brain has gone. `why` is the logs' wording.
+async fn end_namespace(srv: &Server, reason: &str, why: &str) -> ! {
     crate::log(&format!("exiting: {why}"));
     // Nothing new is served by a namespace that is leaving: a connection made now waits in the
     // backlog and sees the end, never a terminal created in a namespace about to go.
@@ -94,11 +148,11 @@ async fn end_namespace(srv: &Server, why: &str) -> ! {
     for (id, o) in &outs {
         if !srv.hub.follows(*id) {
             // Behind everything already queued for it: a subscriber's `exit` and `closed` come first.
-            o.frame(exiting(why));
+            o.frame(exiting(reason));
             o.close_after_drain();
         }
     }
-    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status());
+    srv.hub.farewell(&srv.reg, srv.conns.load(SeqCst) as u64, srv.env.status(), reason);
     // Gone once each has its last frame in its socket (it reads it after this process has left);
     // a peer that isn't reading doesn't keep the namespace past a second.
     let until = Instant::now() + Duration::from_secs(1);
@@ -362,13 +416,17 @@ pub fn brain(args: crate::Args, fd: i32, ns: Option<String>, socket: PathBuf, lo
     }
     let to_owner = {
         let reg = reg.clone();
-        move |h: u32, e: Exit| {
+        move |h: u32, told: Told| {
+            let op = match told {
+                Told::Exited(e) => TermOp::Exited(e),
+                Told::Saved { seq, kept } => TermOp::Saved { seq, kept },
+            };
             if let Some(t) = reg.by_handle(h) {
-                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op: TermOp::Exited(e), done: None });
+                let _ = t.send(Cmd { conn: 0, out: ConnOut::new(), req: 0, op, done: None });
             }
         }
     };
-    start.wait_go(&to_owner);
+    start.wait_go(&|h, e| to_owner(h, Told::Exited(e)));
     reg.go();
     let listener = std::os::unix::net::UnixListener::from(std::mem::replace(&mut start.listener, dup_null()));
     let (hold, ctl) = start.spawn_reader(Box::new(to_owner));
@@ -418,7 +476,22 @@ async fn run(
     env: Arc<env::Policy>,
 ) {
     listener.set_nonblocking(true).expect("nonblocking listener");
-    let listener = tokio::net::UnixListener::from_std(listener).expect("tokio listener");
+    // SAFETY: the registration owns the listener, so its descriptor is open for as long as it is
+    // registered.
+    let listener = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }.expect("tokio listener");
+    let mut spare = fds::Spare::new();
+    // What this brain holds of its own, now that its terminals are restored and settled and no
+    // one is connected: everything open but theirs. (Where descriptors can't be listed, a guess
+    // on the generous side.)
+    let fd_base = match fds::open_now() {
+        Some(open) => open.saturating_sub(reg.len() as u64 * fds::TERMINAL),
+        None => 32,
+    };
+    crate::log(&format!(
+        "open files: {fd_base} of this brain's own beside {} terminal(s), limit {}",
+        reg.len(),
+        fds::limit()
+    ));
     let (accepting, mut accepting_rx) = watch::channel(true);
     let srv = Arc::new(Server {
         reg,
@@ -434,6 +507,8 @@ async fn run(
         hub,
         passive: AtomicUsize::new(0),
         env,
+        leaving: AtomicBool::new(false),
+        fd_base,
     });
 
     // The status tick: rate samples always; with followers, one document per tick to each one due.
@@ -476,12 +551,13 @@ async fn run(
             while let Some(m) = ctl.recv().await {
                 match g3d_hold::link::name(&m) {
                     "shutdown" => {
+                        srv.stop_creating(|| true).await;
                         crate::log(&format!(
                             "the holder is ending the namespace: killing {} terminal(s)",
                             srv.reg.len()
                         ));
                         owner::kill_all(&srv.reg).await;
-                        end_namespace(&srv, "SIGTERM").await;
+                        end_namespace(&srv, exit_reason::SIGTERM, "SIGTERM").await;
                     }
                     "candidate" | "commit" | "upgrade_abort" => {
                         if let Some(tx) = srv.upgrade_tx.lock().unwrap().as_ref() {
@@ -512,11 +588,14 @@ async fn run(
                 // A leftover keeps the namespace: its end would end the person's job.
                 if srv.reg.len() == 0 && srv.active_conns() == 0 && !srv.hub.has_leftovers() {
                     let since = *idle_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= idle_exit {
+                    let idle = || srv.reg.len() == 0 && srv.active_conns() == 0 && !srv.hub.has_leftovers();
+                    if since.elapsed() >= idle_exit && srv.stop_creating(idle).await {
                         end_namespace(
                             &srv,
+                            exit_reason::IDLE,
                             &format!(
-                                "no terminals, no leftovers and no connections but status followers for {idle_exit:?}"
+                                "idle (no terminals, no leftovers and no connections but status followers for \
+                                 {idle_exit:?})"
                             ),
                         )
                         .await;
@@ -528,30 +607,77 @@ async fn run(
         });
     }
 
+    let (mut refused, mut said) = (0u64, None);
     loop {
         if !*accepting_rx.borrow_and_update() {
             // An upgrade's cut: new connections wait in the backlog for the next brain.
             let _ = accepting_rx.changed().await;
             continue;
         }
-        tokio::select! {
-            r = listener.accept() => match r {
-                Ok((stream, _)) => {
-                    let srv = srv.clone();
-                    srv.conns.fetch_add(1, SeqCst);
-                    tokio::spawn(async move {
-                        conn_task(&srv, stream).await;
-                        srv.conns.fetch_sub(1, SeqCst);
-                    });
-                }
+        let mut ready = tokio::select! {
+            r = listener.readable() => match r {
+                Ok(ready) => ready,
                 Err(e) => {
-                    crate::log(&format!("accept: {e}"));
+                    crate::log(&format!("the listening socket: {e}"));
                     tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
                 }
             },
-            _ = accepting_rx.changed() => {}
+            _ = accepting_rx.changed() => continue,
+        };
+        // Near the limit a `create` in flight could take the descriptor a refusal gives up for a
+        // moment (the PTY the holder hands back lands whenever it lands): it finishes first.
+        let no_create = if srv.near_limit() { Some(srv.create_lock.lock().await) } else { None };
+        let accepted = ready.try_io(|l| spare.accept(l.get_ref(), || no_descriptors(&srv)));
+        drop(no_create);
+        match accepted {
+            // Nothing waits after all.
+            Err(_) => {}
+            Ok(Ok(fds::Accepted::Conn(stream))) => {
+                let stream = stream.set_nonblocking(true).and_then(|()| UnixStream::from_std(stream));
+                match stream {
+                    Ok(stream) => {
+                        let srv = srv.clone();
+                        srv.conns.fetch_add(1, SeqCst);
+                        tokio::spawn(async move {
+                            conn_task(&srv, stream).await;
+                            srv.conns.fetch_sub(1, SeqCst);
+                        });
+                    }
+                    Err(e) => crate::log(&format!("a new connection: {e}")),
+                }
+            }
+            Ok(Ok(fds::Accepted::Refused)) => {
+                refused += 1;
+                // Said once a second at most: a client that retries is not a log line each time.
+                if said.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+                    let message = format!(
+                        "refused {refused} connection(s) so far: no descriptor for another (open files: limit {})",
+                        fds::limit()
+                    );
+                    crate::log(&message);
+                    srv.hub.errors.record(code::NO_DESCRIPTORS, None, message);
+                    said = Some(Instant::now());
+                }
+            }
+            Ok(Err(e)) => {
+                crate::log(&format!("accept: {e}"));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
+}
+
+/// The `ERROR` a connection gets when the brain has no descriptor for it (protocol 1.6).
+fn no_descriptors(srv: &Server) -> Vec<u8> {
+    let message = format!(
+        "this daemon has no descriptor for another connection: its open-file limit is {} ({} connection(s), {} \
+         terminal(s)); one that closes frees one",
+        fds::limit(),
+        srv.conns.load(SeqCst),
+        srv.reg.len()
+    );
+    frame::encode_json(ty::ERROR, 0, &WireError::new(code::NO_DESCRIPTORS, message))
 }
 
 struct Conn {
@@ -827,6 +953,10 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 reply_err(&c.out, req, code::BUSY, "termd is upgrading; create after it");
                 return Flow::Continue;
             }
+            if srv.leaving.load(SeqCst) {
+                reply_err(&c.out, req, code::BUSY, "the namespace is leaving; nothing is created in it");
+                return Flow::Continue;
+            }
             if let Some(t) = srv.reg.by_id(&spec.id) {
                 if adopt {
                     let i = t.info.lock().unwrap().clone();
@@ -848,6 +978,11 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
                 } else {
                     reply_err(&c.out, req, code::EXISTS, format!("terminal {:?} exists", spec.id));
                 }
+                return Flow::Continue;
+            }
+            if let Err(why) = srv.room_for_another() {
+                srv.hub.errors.record(code::TOO_MANY, Some(&spec.id), why.clone());
+                reply_err(&c.out, req, code::TOO_MANY, why);
                 return Flow::Continue;
             }
             let (id, cols, rows) = (spec.id.clone(), spec.cols, spec.rows);
@@ -983,19 +1118,17 @@ async fn handle_request(srv: &Arc<Server>, c: &mut Conn, payload: &[u8]) -> Flow
             }
         }
         Op::Stop => {
-            crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             let _ = srv.accepting.send(false);
+            srv.stop_creating(|| true).await;
+            crate::log(&format!("stop requested: killing {} terminal(s)", srv.reg.len()));
             owner::kill_all(&srv.reg).await;
-            // The asker hears it as every other connection will: after its reply.
+            // The asker hears it as every other connection does, after its reply, and they hear
+            // it now. Leaving from here, with this connection still among the server's, is what
+            // keeps the process until the reply is in its socket (`end_namespace` waits for each
+            // connection's writer): a fixed sleep once stood in for that, and held everyone's
+            // word back by its 200 ms.
             reply_ok(&c.out, req, &Empty {});
-            c.out.frame(exiting("stop"));
-            c.out.close_after_drain();
-            let srv = srv.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                end_namespace(&srv, "stop").await;
-            });
-            return Flow::Close;
+            end_namespace(srv, exit_reason::STOP, "stop").await
         }
         Op::Upgrade(u) => {
             if let Some(b) = &u.binary {

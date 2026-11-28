@@ -32,9 +32,13 @@ What exists on branch `termd`, and where it departs from the plan below:
   the brain's heartbeat (the watchdog test); a resize to one magic size fails as a size the emulator
   could not make room for (the refused-resize test: libghostty refuses no size in range but by
   running out of memory); a `create` of one magic id gets no owner thread, as when the brain has no
-  descriptor or thread left for one (the orphaned-create test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
+  descriptor or thread left for one (the orphaned-create test), and one of another is asked of the
+  holder while every descriptor the brain may have is taken (the lost-PTY test); `G3D_TERMD_TEST_BRAIN_FAIL_FILE` makes a brain exit at
   start while that file exists (the crash-loop test); `G3D_TERMD_TEST_ENGINE_FILE` names the engine
-  a brain reports (the cross-engine handoff test); `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
+  a brain reports (the cross-engine handoff test); while the file `G3D_TERMD_TEST_HOLDER_FULL_FILE`
+  names exists, the holder's descriptor table is full for each read of its brain's link (the
+  unsaved-screen test; `g3d-hold`'s own `test-hooks` feature, which `g3d-termd`'s turns on);
+  `G3D_TERMD_TEST_SESSION_ENV_FILE` stands in for
   the user manager (the environment test); `G3D_TERMD_TEST_CANDIDATE_DIES_FILE` makes an upgrade's
   candidate die 100 ms after it says `ready` (the died-after-commit test); `G3D_TERMD_TEST_RECORD_MAJOR_FILE`
   makes `--check-holder-record` read only the next record format (the incompatible-record test). The
@@ -63,14 +67,15 @@ What exists on branch `termd`, and where it departs from the plan below:
   longer reaches the browser.
 - **Not done in S1**: the resize-at-a-live-prompt comparison against the browser's emulator
   (the "resize clearing prompt lines" risk below), and `g3d attach` under vim and Claude Code
-  by hand (the query-filter coverage risk) — both are for the operator to try. Hot upgrade,
-  packed cells and the Rust relay are later stages.
+  by hand (the query-filter coverage risk) — both are for the operator to try. Packed cells and
+  the Rust relay are later stages (hot upgrade was one, and is built: below).
 - **Designed after S1:** the holder/brain split is built ([below](#holder-and-brain-as-built-2026-11-12)),
   and so are the environment policy and the defaults audit's decisions
   ([below](#environment-and-defaults-as-built-2026-11-12)), and so is protocol 1.1's status stream
   with everything that renders it ([below](#status-as-built-2026-11-12)), and so are process trees
   and the holder's re-exec ([Process trees and the holder's re-exec as built](#process-trees-and-the-holders-re-exec-as-built-2026-11-14)).
-  Not built yet: the config file and `g3d config`.
+  Not built yet: the config file's settings (`termd.toml` exists and carries `[env]` only; every
+  other setting is a flag) and `g3d config`.
 - **macOS (darwin-arm64)** builds and passes every termd gate, process trees and the holder's
   re-exec included ([Linux and macOS](#linux-and-macos); MACOS.md has what macOS does differently
   and the measurements).
@@ -118,8 +123,9 @@ It ignores `SIGINT`, `SIGQUIT`, `SIGTSTP` and `SIGPIPE`. Its panic hook logs, th
 fd (`g3d-termd --brain --hold-fd N`, plus every flag the holder was started with). Each message is
 one frame in the public header with `flags` = the number of fds it carries and one JSON object
 (`{"m": …}`); fds ride `SCM_RIGHTS` on the `sendmsg` that carries the frame's first byte, and the
-reader queues them in order. The holder's side is non-blocking with an outgoing queue (a wedged
-brain cannot block it); the brain's is blocking. Messages, holder → brain: `welcome` (instance,
+reader queues them in order. A reader whose descriptor table is full gets the frame without its
+fds, marked so, and the link carries on ([Open files](#open-files)). The holder's side is
+non-blocking with an outgoing queue (a wedged brain cannot block it); the brain's is blocking. Messages, holder → brain: `welcome` (instance,
 generation, holder pid and version, `candidate`; fds: the listener, `seq_marks`), `term` (handle,
 slot, id, pid, the brain's opaque `meta`, the exit status if reaped; fds: the master, then the
 stored blobs newest first), `terms_done`, `go`, `spawned`, `exited`, `candidate`, `commit`,
@@ -127,7 +133,11 @@ stored blobs newest first), `terms_done`, `go`, `spawned`, `exited`, `candidate`
 `kill`, `release`, `snapshot` (fd: the blob), `alive`, `upgrade`, `upgrade_cancel`, `handoff_done`,
 `ready`, `upgrade_abort`, `exit_namespace`. Hold 2.2 adds `killed` (a close's report), `leftover`
 and `leftover_gone`, `welcome`'s `trees`, `leftovers`, `upgrades` and `upgrade_failed`, and
-`upgrade` and `candidate` with `holder` (its re-exec).
+`upgrade` and `candidate` with `holder` (its re-exec). Hold 2.3 adds the holder's answer to each
+`snapshot`: `snapshot_kept` or `snapshot_lost` (no descriptor for it), with the terminal's handle
+and the screen's `seq`. A minor only adds: the holder sends them to a brain whose `hello` says 2.3
+or later, and a 2.3 brain under an older holder (a brain upgraded before its holder) hears
+neither and takes a screen it sent as saved, as before.
 
 **Saving and restoring screens.**
 
@@ -179,7 +189,11 @@ whose adapter this relay started is still alive: during a restart termd lists ev
 no owner for a moment, and a second adapter would fight the first. "Unknown is not empty" needed
 no change: a listing that can't get a `WELCOME` (a brain restarting, `brain_failed`) is an error.
 
-**Not built yet:** a fuzzed hold-link decoder. (The brain's `oom_score_adj` +300 is set; process
+**Nothing here is left unbuilt.** The hold link's decoder is fuzzed (`g3d-hold`,
+`link::tests::the_reader_survives_any_bytes`: seeded streams of true messages, headers that lie
+about their length, type or fds, payloads that are no message, and noise, cut anywhere; the reader
+answers a message or an error, never a panic, which in the holder would end every shell: a frame
+naming fds that had not arrived was the case the gate's hand-made break hit). (The brain's `oom_score_adj` +300 is set; process
 trees and the holder's re-exec are built: [as built](#process-trees-and-the-holders-re-exec-as-built-2026-11-14).) (The status stream, the relay's
 status connection and its re-adopting of terminals whose adapters gave up are built: [Status as
 built](#status-as-built-2026-11-12).)
@@ -402,7 +416,7 @@ new file.
 What the branch has of [Status](#status), and where it departs from it. Protocol 1.1 is whole: the
 daemon announces `proto` `[1, 6]` (1.2 adds [keys and paste](#keys-and-paste-protocol-12), 1.3
 `key`'s `option_as_alt`, 1.4 [the mouse](#the-mouse-protocol-14), 1.5 a paste of any size, 1.6
-`ERROR` `exiting` when a namespace leaves) and the
+`ERROR` `exiting` and `daemon.exit_reason` when a namespace leaves) and the
 feature `status`.
 
 **The daemon** (`crates/g3d-termd/src/status.rs`, the types in `g3d-wire`'s `Status`):
@@ -451,7 +465,28 @@ feature `status`.
   sends each follower a last document with `exiting: true` and no terminals and every other
   connection `ERROR` `exiting` (protocol 1.6: a bare close read like a crash, and a client rode
   out its whole reconnect window on it), closes them, and goes once each has that last frame in
-  its socket, a second at most (it waited for the followers to close their own ends).
+  its socket, a second at most (it waited for the followers to close their own ends). Both say
+  which way it left, in one of three words (`g3d_wire::exit_reason`: `stop`, `sigterm`, `idle`):
+  the document as `daemon.exit_reason`, the `ERROR` in its message. A viewer shows "stopped" or
+  "idle, gone" from the word instead of guessing from what it saw last; `g3d status` prints it
+  (`exiting (idle)`).
+- Leaving starts by refusing `create` (`busy`), under the lock a create holds while it runs
+  (`Server::stop_creating`): `stop` and `SIGTERM` end every terminal before anything else, which
+  takes as long as the slowest program takes to die, and a create from another connection in that
+  time started a program the leaving then swept away, its subscribers given no `exit` (found
+  reading `stop`; measured with a program that ignores `SIGHUP` and `--kill-term-after-ms` 1500:
+  eight terminals created up to 1.4 s into a stop). The idle exit looks again with creates held
+  off, and stays if a terminal was made since it looked.
+- `stop` leaves as soon as it has replied. It used to sleep 200 ms between the reply and telling
+  anyone else (measured: an idle connection's `ERROR` and a follower's last document 202 to 204 ms
+  after the asker's reply, three runs). Ending the terminals was never the reason: that is done,
+  and waited for, before the reply. The sleep came with the first daemon, whose `stop` called
+  `exit` right after queueing its reply and needed the reply in the socket first; leaving has
+  since waited for every connection's writer itself. `stop` now leaves from its own request
+  handler, so the asker's connection is still among those waited for: the others hear 0.01 to
+  0.3 ms after the reply (the same three runs). An asker that follows the status document hears
+  the end the way a follower does, in its last document after its reply (it got the `ERROR` and
+  no document).
 - Settings (flags, passed to every brain): `--status-interval-ms` 1000, `--status-min-interval-ms`
   250, `--status-max-interval-ms` 60000, `--status-keepalive-ms` 30000,
   `--status-rate-window-ms` 5000, `--status-errors` 32.
@@ -779,7 +814,8 @@ There is no tmux fallback.
   a new daemon on the name right away (it used to meet, for about a second, a socket that accepted,
   hung and reset, and a start that failed with "another g3d-termd serves"). A connection that only follows status (or pings) does not count: the relay keeps a
   status connection to every namespace it serves ([Status](#status)), and an empty daemon must
-  still be able to leave. Followers get a last `status` event with `daemon.exiting: true`, then
+  still be able to leave. Followers get a last `status` event with `daemon.exiting: true` and
+  `daemon.exit_reason` (`stop`, `sigterm` or `idle`), then
   the close; any other connection open when a namespace leaves (`stop`, `SIGTERM`) gets `ERROR`
   `exiting`, so it knows not to reconnect. The next relay operation starts a fresh namespace. An empty daemon exiting is also the
   natural point where a new binary takes over.
@@ -1094,7 +1130,8 @@ spawn, the holder (single-threaded, so `fork` is safe):
   naming the errno;
 - replies to the brain with the pid and a dup of the master fd; it keeps its own copy;
 - holds the program from then on, so a `create` that fails in the brain after this point (no
-  descriptor for the owner thread's wake, no thread, an emulator that can't be set up) ends it:
+  descriptor for the PTY itself or for the owner thread's wake, no thread, an emulator that can't
+  be set up) ends it:
   the brain asks for a hangup and releases the terminal, and the client gets `spawn_failed`. A
   program left held with no owner thread ran on in no list and came back as a terminal nobody
   created at the next brain's start;
@@ -1121,7 +1158,12 @@ the native wall at about 120 terminals from a default macOS shell).
   `kern.maxfilesperproc` files, 61,440 on the M2) and which setrlimit(2) says a soft limit may not
   be, so to the lesser of the hard limit and `kern.maxfilesperproc`, else `OPEN_MAX` (10,240). A
   raise the system refuses is logged with its reason, never passed over: the daemon then serves
-  what the limit allows.
+  what the limit allows. A soft limit that arrives already above that ceiling (a shell can hand
+  down a million) is left as it is and means nothing: the log says where the system really stops
+  a process (`…; the system stops a process at 61440`), and everything the daemon reckons
+  against its limit (a refusal's message, how many terminals a namespace may hold) uses that
+  number (`g3d_hold::open_file_limit`). Found in the upgrade rehearsal: a brain started from
+  such a shell said `limit 1048576`.
 - **The brain raises its own** because the holder starts every process, the brain too, with the
   soft limit the daemon was started with (it has no way to tell a child that wants the raised
   one). Before this the brain ran at the starter's limit however high the holder's was, and it is
@@ -1134,6 +1176,76 @@ the native wall at about 120 terminals from a default macOS shell).
 Measured on the M2 (2026-11-27), a daemon started under `ulimit -S -n 256` with 150 terminals of `sleep`: the
 holder held 163 descriptors and the brain 464, and a terminal's own `ulimit -n` read 256. The
 system's own ceiling is next: macOS allows 511 PTYs in all (`kern.tty.ptmx_max`).
+
+**At the limit** (the hard one, since both raise to it), a process that is handed a descriptor has
+nowhere to put it, and the kernel closes it on the way: a `recvmsg` of `SCM_RIGHTS` into a full
+table fails `EMSGSIZE` on macOS (the bytes stay for the next read) and returns the bytes with
+`MSG_CTRUNC` on Linux. The hold link's reader takes both as "this frame's fds were lost" and hands
+the frame on without them (`link::Msg::lost_fds`); the sender still has its own copies. It used to
+fail there, which ended whichever process was reading:
+
+- **The brain, handed a new terminal's PTY.** `create` answers `spawn_failed` (`termd's engine has
+  no descriptor left for the terminal's PTY (open files: limit 64); its program was hung up`), the
+  holder is told to hang the program up and let it go, and the brain serves on. Before, the brain
+  exited (`hold link: Message too long (os error 40); exiting`), every connection closed, and the
+  next brain restored a terminal nobody had been told of. With one or two descriptors free it is
+  the owner thread's wake that fails, and with three a terminal starts (macOS: a PTY and a pipe).
+- **The holder, handed a saved screen.** It keeps the screens it had, says so once per terminal in
+  its log, and says when one is saved again. Before, it dropped the brain's link. It also tells
+  the brain (hold 2.3, `snapshot_lost`; `snapshot_kept` for every one it does keep), and the
+  brain's `saved_seq` is that answer: it moves when the holder says it holds the screen, not when
+  the brain sends one. So the status document goes on saying where a crash would really restore
+  the terminal to, an `unsaved` error names the terminal, and the owner thread tries again at
+  each interval. (For a round the document ran ahead: the brain could not tell that a screen it
+  sent had found no room.) Gate: `tests/status.rs`, a test hook that fills the holder's table for
+  each read of the link while a file exists; `saved_seq` stays at the kept screen through
+  several intervals, a crash then loses exactly `seq − saved_seq`, and with room again the next
+  screen is kept.
+- **A starting brain, handed the listener or a terminal.** It can't serve without them: it says
+  which and exits, and the holder's count of failed starts and `brain_failed` take it from there.
+- **A namespace's size.** A brain at its start holds more for a terminal than one that has
+  settled: the PTY, the two saved screens the holder hands over with it until its owner thread
+  has restored from one, and that thread's wake (`fds.rs`: five descriptors where a settled
+  terminal is three, on macOS; four where it is two, on Linux). So a namespace grown to what a
+  settled brain can hold did not come back whole. Tried under a hard limit of 96: 27 terminals
+  ran, the brain was killed, and the next one logged `terminal t26: wake fd: Too many open files
+  (os error 24); hanging up its program`: a restart ended a person's shell. `create` now
+  answers `too_many` where the next start would stop fitting (`Server::room_for_another`): the
+  terminals after it, times the start's cost each, plus what the brain holds of its own (counted
+  at its start) and 8 to spare, against the limit. Under 96 that is 15 terminals (`this namespace
+  holds 15 terminal(s) and can hold 15: an engine that starts with them … needs 5 descriptors
+  for each … and 20 for itself, and its open-file limit is 96`), and all 15 come back (Linux,
+  where the cost is 4: 19, and all 19). At the
+  limits daemons really run at (61,440 on the M2, where the system has 511 PTYs; 524,288 under
+  systemd) the count is far past anything else's.
+  Chosen over a start that takes back what fits and names the rest: the refusal is arithmetic at
+  the one place a namespace grows, the same on every start, and it leaves nothing to carry
+  between brains; a start that leaves terminals behind leaves them running with no one reading
+  them, which is the state this is meant to keep a person out of.
+- **The holder, starting a brain.** It costs the holder two descriptors (the link's pair, closed
+  again but for one end) and nothing per terminal: a message queued for a brain shares the
+  descriptor the holder keeps (`holder.rs`, `Kept`), where it used to carry a `dup` of it. With
+  the dups, handing over took as many descriptors again as the holder held, all at once, and
+  the first `dup` to fail was an `expect`: the holder panicked, and its panic aborts. Thirty
+  terminals with two saved screens each under a hard limit of 176 did it at the first brain
+  restart (`holder panicked … dup: Too many open files`, every shell gone); the same thirty now
+  come back, each from its newest screen.
+- **A new connection.** It is told: `ERROR` `no_descriptors`, with the limit and what holds it,
+  then the close. The brain keeps one descriptor spare (`fds::Spare`), and its slot is where
+  such a connection lands for the length of the refusal. Before, `accept` simply failed, and
+  the client got no word: macOS drops a connection whose `accept` fails (measured: the client
+  read end of file 51 µs after its `HELLO`, and the connection was no longer in the backlog),
+  and Linux leaves it waiting for a descriptor. Because of what macOS does, `accept` is never
+  called without a free descriptor in hand: a probe (a second copy of the spare) says whether
+  one is free beside the spare, and if not the spare is given up for two system calls. Nothing
+  of the brain's own may take it in between: a saved screen's blob and an owner's wake are
+  allocated under a lock the refusal holds alone (`fds::allocating`), and near the limit a
+  `create` in flight finishes first. That was measured, not assumed: with eight terminals saving
+  a screen every 5 ms at the limit, 7 to 9 of 4,000 connections were dropped unanswered until
+  the lock; then none (and on Linux, 4,000 of 4,000 answered, with 49 connections fitting under a
+  limit of 64). What is left is code that is not ours opening a file in that moment (a
+  library, the log's rotation). Refusals are logged once a second at most, with their count,
+  and the count is in the status document's errors.
 
 ### Process trees
 
@@ -1612,6 +1724,77 @@ flood at once. S1's
 flood gate checks daemon RSS with a ceiling, so a regression of the spike's 44 GB kind
 fails a test, not the machine.
 
+## One connection, several terminals: no fairness between them
+
+A stated limit, not built around: **a connection's frames go out in the order they were queued,
+whichever terminal they belong to.** The flow limits are per subscription (lossy 4 MiB, a blocking
+owner's 1 MiB high mark); the writer is per connection, one queue (`out.rs`, `ConnOut`). So on a
+connection that subscribes to several terminals, a quiet terminal's next frame waits behind
+whatever the busy ones have queued ahead of it, and that is bounded only by their limits: about
+1 MiB for each blocked owner, up to 4 MiB for each lossy subscriber.
+
+The wait is the bytes queued for the connection over the pace the client reads at. Measured on
+the M2 (2026-11-27, macOS 27.2, load average about 5 from other work; one run):
+`tests/shared_socket.rs`, which is a measurement and runs only by name (`cargo test --features
+g3d-termd/test-hooks -p g3d-termd --test shared_socket -- --ignored --nocapture`). One connection
+owns N terminals running `yes` (flow `block`) and reads at a set pace; a marker typed into a quiet
+terminal (`cat`) is timed from its `INPUT` to the `OUTPUT` that echoes it, 12 markers a row.
+"Blocked" is how many floods termd had stopped reading, "queued" the bytes waiting for the
+connection.
+
+| floods | the connection reads (measured) | the quiet terminal is on | blocked | queued | wait: min | median | max |
+|---|---|---|---|---|---|---|---|
+| 0 | as fast as it can (0.0 MB/s) | the same connection | 0 | 0 KiB | 0.2 ms | 0.5 ms | 2.0 ms |
+| 1 | as fast as it can (46.1 MB/s) | the same connection | 0 | 1 KiB | 0.1 ms | 0.1 ms | 0.1 ms |
+| 2 | as fast as it can (49.5 MB/s) | the same connection | 0 | 2 KiB | 0.1 ms | 0.2 ms | 0.2 ms |
+| 4 | as fast as it can (43.1 MB/s) | the same connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 17.0 ms |
+| 8 | as fast as it can (34.4 MB/s) | the same connection | 0 | 3 KiB | 0.1 ms | 0.2 ms | 17.6 ms |
+| 8 | as fast as it can (38.2 MB/s) | its own connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 0.8 ms |
+| 0 | 32 MB/s (0.0) | the same connection | 0 | 0 KiB | 0.1 ms | 0.2 ms | 0.2 ms |
+| 1 | 32 MB/s (26.6) | the same connection | 0 | 1 KiB | 0.1 ms | 0.2 ms | 23.7 ms |
+| 2 | 32 MB/s (32.0) | the same connection | 2 | 1526 KiB | 19.2 ms | 41.4 ms | 63.2 ms |
+| 4 | 32 MB/s (32.0) | the same connection | 3 | 3299 KiB | 93.0 ms | 104.6 ms | 111.5 ms |
+| 8 | 32 MB/s (31.3) | the same connection | 6 | 6851 KiB | 118.8 ms | 218.5 ms | 252.8 ms |
+| 8 | 32 MB/s (32.0) | its own connection | 7 | 7264 KiB | 0.2 ms | 0.2 ms | 0.3 ms |
+| 0 | 8 MB/s (0.0) | the same connection | 0 | 0 KiB | 0.1 ms | 0.2 ms | 0.4 ms |
+| 1 | 8 MB/s (8.0) | the same connection | 1 | 763 KiB | 0.5 ms | 70.5 ms | 106.1 ms |
+| 2 | 8 MB/s (8.0) | the same connection | 2 | 1527 KiB | 139.9 ms | 192.8 ms | 215.9 ms |
+| 4 | 8 MB/s (8.0) | the same connection | 4 | 3326 KiB | 262.9 ms | 419.7 ms | 463.9 ms |
+| 8 | 8 MB/s (8.0) | the same connection | 8 | 6792 KiB | 785.6 ms | 853.3 ms | 905.5 ms |
+| 8 | 8 MB/s (8.0) | its own connection | 8 | 6929 KiB | 0.1 ms | 0.2 ms | 1.7 ms |
+
+What the rows say:
+
+- The arithmetic holds: 8 floods read at 32 MB/s had 6851 KiB queued, and 6851 KiB ÷ 32 MB/s is
+  219 ms against 218.5 measured. A flood that is held back keeps about 0.85 MiB queued (its high
+  mark is 1 MiB, `--block-high`), so the wait grows by that much per flood, over the pace.
+- A connection that reads faster than its floods produce (34 to 50 MB/s here) blocks none of them
+  and a keystroke's echo waits 0.2 ms. The wait appears when the client is the slow side, which
+  a client that parses and draws what it reads is, at some pace.
+- A quiet terminal on its own connection waits 0.2 ms whatever the floods do. That is the way
+  out today, and PROTOCOL.md's "Flow control" says so: one connection per terminal (the relay's
+  adapters do; `g3d attach` and `watch` have one terminal each), or `flow: "lossy"`, which trades
+  the wait for dropped output and a repaint.
+
+Who meets it: a client that puts many terminals on one socket and can fall behind their sum, a
+native viewer drawing a wall of them from one connection being the one in sight. No client in
+this repository does.
+
+**What a fair writer would be** (a design to discuss; nothing of it is built): a queue per
+subscription inside `ConnOut` and a writer that takes from them in turn, a bounded number of bytes
+each (deficit round robin; a quantum near the 64 KiB read chunk), connection-level frames first.
+A quiet terminal's frame would then wait for one quantum per busy terminal (by arithmetic, not
+measurement: 8 floods at 8 MB/s, 8 × 64 KiB ÷ 8 MB/s, about 64 ms where 853 was measured), and
+for nothing when its own queue is the only one that moved. What
+it has to keep: each terminal's frames in their order, and the orders the protocol promises
+between a stream and stream 0 (a `resize`'s `size` event and repaint before its `REPLY`, a
+subscribe's `REPLY` before its `REPAINT`, `exit` and `closed` before a namespace's `ERROR`
+`exiting`), which today fall out of one queue and would have to be carried on purpose: a reply
+that belongs to a terminal riding that terminal's queue. And what it can't change: one socket is
+one byte stream, so a frame once started is finished before another begins (a 16 MiB repaint
+holds the socket for its length), and the kernel's socket buffer is first in, first out below
+anything termd orders.
+
 ## Engine configuration (per terminal)
 
 - `set_default_fg_color` / `bg` / `cursor` from `create.colors`, else daemon defaults
@@ -1634,7 +1817,8 @@ too, as Ghostty does) at start, flags override the file, and the brain re-reads 
 start, so `g3d upgrade` applies changes without ending a shell (phux applies `[defaults]` the same
 way). The holder's own settings (`[holder]`) are read once when it starts. `g3d config` prints every
 setting with its value, its default and where the value came from. Settings that apply per
-terminal are fixed when the terminal is created. Until the file exists (not built yet), every
+terminal are fixed when the terminal is created. Until the file carries settings (not built yet:
+it has `[env]` alone), every
 setting is a `g3d-termd` flag, named below, which the holder passes to each brain; what is built is
 in [Environment and defaults as built](#environment-and-defaults-as-built-2026-11-12).
 
@@ -1706,9 +1890,12 @@ terminals, then asks each one for its state, then polls. The shape is PROTOCOL.m
 - The brain builds the document once per tick and sends the same bytes to every follower. One
   serialization serves every client, at any number of clients.
 - A push happens when something changed since the last one, and no sooner than the follower's
-  interval (default 1 s). "Changed" means any field except the sampled gauges (RSS, memory,
-  rates) changed, or a rate crossed zero; while any terminal is producing output, every interval
-  counts as changed so its rate stays live. When nothing happens, a keepalive every 30 s carries
+  interval (default 1 s). "Changed" means any field except the sampled gauges (RSS, a terminal's
+  memory and history rows, rates) changed, or a rate crossed zero; while any terminal is producing
+  output, every interval counts as changed so its rate stays live. (History rows were not a gauge
+  at first, though an owner thread samples them with the memory, about once a second: the sample
+  after a burst of output then pushed a document of its own, up to a second and a half after the
+  output had ended. The document sent when the rate reaches zero carries the final count.) When nothing happens, a keepalive every 30 s carries
   fresh gauges. A quiet daemon therefore sends nothing but keepalives.
 - RSS of the holder and the brain comes from `/proc/<pid>/statm` on Linux and `proc_pidinfo` on
   macOS (a `cfg` seam).
@@ -2290,7 +2477,14 @@ available, `flock` on the shared heavy lock, one at a time).
   - a subscribe cut mid-escape-sequence (the continuation case);
   - a repaint replayed into a fresh libghostty terminal equals termd's active area,
     cursor and modes, primary and alternate;
-  - resize ordering (no byte after the `size` event's `seq` was produced at the old size);
+  - resize ordering (no byte after the `size` event's `seq` was produced at the old size). As
+    built: a resize reads the PTY first, until it is empty or 256 KiB have come
+    (`PRE_RESIZE_MAX`). It was "until it is empty" alone, and a program that writes as fast as it
+    is read never empties it: takes from a wedged owner of a `yes` read 1 KiB to 22.8 MB ahead of
+    their resize (24 takes, three runs of the gate), by how the reader and the writer happened
+    to be scheduled, all of it queued for the subscribers whatever their limits (a blocking
+    owner's is 1 MiB) and the terminal answering nothing else meanwhile; where the reader is
+    the slower of the two it would not have ended. With the bound: 1 KiB to 263,070 B;
   - each query answered exactly once;
   - `view` across new output;
   - lossy lag → one `lagged` + repaint + state; stalled subscribers under an event flood
