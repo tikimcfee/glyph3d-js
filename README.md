@@ -5,6 +5,9 @@ using GPU-instanced glyphs on Three.js (WebGL2 & WebGPU). Thousands of glyphs in
 draw call — built for navigating source code, directory trees, and live terminals
 in 3D space.
 
+> The terminal daemon (`g3d-termd`, `g3d`, the termd wire) now lives at
+> https://github.com/tikimcfee/g3d-termd; the copy under `crates/` is no longer maintained.
+
 <p align="center">
   <img src="docs/media/code-in-3d.png" alt="A wall of source files rendered as GPU-instanced text in 3D, receding at an angle" width="820">
   <br>
