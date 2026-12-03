@@ -1,5 +1,11 @@
 # glyph3d-js
 
+> **Archived (2026-12-02).** glyph3d-js is retired: no more JS. What comes next is native
+> applications built to run in a WASM (or WASM-adjacent) in-browser runtime. The renderer and
+> terminal wall live on in [glyph3d-rs](https://github.com/tikimcfee/glyph3d-rs), the terminal
+> daemon in [g3d-termd](https://github.com/tikimcfee/g3d-termd), and agent coordination in rmuxai
+> (formerly gomuxai). This repository is kept read-only for its history.
+
 High-performance **3D text and code rendering** for [Three.js](https://threejs.org/),
 using GPU-instanced glyphs on Three.js (WebGL2 & WebGPU). Thousands of glyphs in a single
 draw call — built for navigating source code, directory trees, and live terminals

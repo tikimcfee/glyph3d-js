@@ -1,5 +1,14 @@
 # CLAUDE.md — Project Guide for AI Assistants
 
+> **Archived (2026-12-02).** glyph3d-js is retired: no more JS. What comes next is native
+> applications built to run in a WASM (or WASM-adjacent) in-browser runtime. The renderer and
+> terminal wall live on in [glyph3d-rs](https://github.com/tikimcfee/glyph3d-rs), the terminal
+> daemon in [g3d-termd](https://github.com/tikimcfee/g3d-termd), and agent coordination in rmuxai
+> (formerly gomuxai). This repository is kept read-only for its history.
+
+Don't build or install from this repository: `make build` and `make termd` would put its
+unmaintained termd (protocol 1.6) over g3d-termd's in `~/.local/bin`, so `make termd` refuses.
+
 ## What this is
 
 glyph3d-js renders thousands of text glyphs in 3D at 60fps via GPU instancing on

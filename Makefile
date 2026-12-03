@@ -45,7 +45,7 @@ GOFLAGS := -trimpath -ldflags='$(LDFLAGS)'
 
 # --- Default: build for current platform ---
 
-build: prep termd
+build: prep
 	@mkdir -p $(BIN_DIR)
 	# Build beside, then rename over: a running relay keeps its inode, the next start gets the new.
 	cd $(CLI_DIR) && go build $(GOFLAGS) -o $(BIN_DIR)/$(BINARY).new . && mv -f $(BIN_DIR)/$(BINARY).new $(BIN_DIR)/$(BINARY)
@@ -63,6 +63,9 @@ CARGO_OUT := $(or $(CARGO_TARGET_DIR),target)
 HOST_OS   := $(shell go env GOOS)
 
 termd:
+	@echo "glyph3d-js is archived: its termd (crates/) is unmaintained. Build g3d-termd from https://github.com/tikimcfee/g3d-termd instead."; exit 1
+
+termd-archived:
 ifneq ($(filter linux darwin,$(HOST_OS)),)
 	@tools/termd-vendor.sh
 	CARGO_BUILD_JOBS=$${CARGO_BUILD_JOBS:-8} cargo build --release -p g3d-termd -p g3d
